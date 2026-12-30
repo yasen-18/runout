@@ -466,17 +466,18 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "runout"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "runout-desktop",
  "runout-players",
  "runout-scene",
  "windows",
+ "winresource",
 ]
 
 [[package]]
 name = "runout-desktop"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "pollster",
@@ -487,14 +488,14 @@ dependencies = [
 
 [[package]]
 name = "runout-players"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "runout-scene"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -507,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "runout-snow"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "pollster",
@@ -615,6 +616,12 @@ name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
+name = "version_check"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wasm-bindgen"
@@ -941,6 +948,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
  "windows-link",
+]
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "version_check",
 ]
 
 [[package]]

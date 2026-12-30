@@ -1,6 +1,9 @@
 //! Runout: a record player on the desktop that shows what is playing.
 
+#![windows_subsystem = "windows"]
+
 mod art;
+mod ask;
 mod assets;
 mod director;
 mod instance;
@@ -31,6 +34,11 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
 fn main() -> ExitCode {
+    // From the Start menu there are no options and no console.
+    let from_start_menu = std::env::args_os().len() <= 1;
+    if !from_start_menu {
+        ask::use_callers_console();
+    }
     let options = match options::parse(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(problem) => {
@@ -44,12 +52,15 @@ fn main() -> ExitCode {
     } else if options.quit {
         quit()
     } else {
-        start(&options)
+        start(&options, from_start_menu)
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
+            if from_start_menu {
+                ask::tell_problem(&error.to_string());
+            }
             ExitCode::FAILURE
         }
     }
@@ -64,9 +75,16 @@ fn quit() -> Result<(), Error> {
     Ok(())
 }
 
-fn start(options: &Options) -> Result<(), Error> {
+fn start(options: &Options, from_start_menu: bool) -> Result<(), Error> {
     // Held until everything else is gone.
     let Some(instance) = Instance::claim(NAMES)? else {
+        if from_start_menu {
+            return if ask::stop_running_one() {
+                quit()
+            } else {
+                Ok(())
+            };
+        }
         return Err("Runout is already running. `runout --quit` stops it.".into());
     };
     log::open();
