@@ -14,9 +14,21 @@ use crate::source::{Event, PlayerSource, Reading, SourceId};
 use crate::track::{PlayState, Snapshot};
 use run::RunError;
 
-const PLAYING_INTERVAL: Duration = Duration::from_secs(1);
-const IDLE_INTERVAL: Duration = Duration::from_secs(3);
-const NOT_RUNNING_INTERVAL: Duration = Duration::from_secs(5);
+/// How long to wait between reads. Each one costs about 55 ms of CPU time.
+mod interval {
+    use std::time::Duration;
+
+    /// While Spotifast's media session announces changes, reads only correct drift.
+    pub const PLAYING_WITH_SESSION: Duration = Duration::from_secs(15);
+    pub const IDLE_WITH_SESSION: Duration = Duration::from_secs(30);
+    /// The command may not have caught up yet when a change is announced, so look again soon.
+    pub const AFTER_CHANGE: Duration = Duration::from_secs(1);
+
+    pub const PLAYING: Duration = Duration::from_secs(1);
+    pub const IDLE: Duration = Duration::from_secs(3);
+    /// Only looks for the process; the command is not run.
+    pub const NOT_RUNNING: Duration = Duration::from_secs(5);
+}
 
 /// The command needs about 3.2 s to report that Spotifast is unreachable, so this must be longer.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -27,19 +39,30 @@ const MIN_CALL_GAP: Duration = Duration::from_millis(250);
 /// One bad read is a hiccup. After this many in a row the last reading is no longer trusted.
 const FAILURES_BEFORE_CLEARING: u32 = 2;
 
-/// Asks for an immediate read. Cheap, never blocks, and can be called from any thread.
+/// Passes on what Spotifast's own media session shows. Never blocks; usable from any thread.
 #[derive(Clone)]
-pub struct Nudge(mpsc::Sender<()>);
+pub struct Nudge {
+    wake: mpsc::Sender<()>,
+    has_session: Arc<AtomicBool>,
+}
 
 impl Nudge {
+    /// Asks for an immediate read.
     pub fn read_now(&self) {
-        let _ = self.0.send(());
+        let _ = self.wake.send(());
+    }
+
+    /// While a session exists, `read_now` is expected on every change and regular reads slow down.
+    pub fn set_session_exists(&self, exists: bool) {
+        if self.has_session.swap(exists, Ordering::Relaxed) != exists {
+            self.read_now();
+        }
     }
 }
 
 pub struct SpotifastSource {
     latest: Arc<Mutex<Option<Snapshot>>>,
-    wake: mpsc::Sender<()>,
+    nudge: Nudge,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -50,8 +73,10 @@ impl SpotifastSource {
         let latest = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let (wake, woken) = mpsc::channel();
+        let has_session = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             configured_exe,
+            has_session: has_session.clone(),
             latest: latest.clone(),
             events,
             stop: stop.clone(),
@@ -59,14 +84,14 @@ impl SpotifastSource {
         };
         Self {
             latest,
-            wake,
+            nudge: Nudge { wake, has_session },
             stop,
             worker: Some(thread::spawn(move || worker.run(&woken))),
         }
     }
 
     pub fn nudge(&self) -> Nudge {
-        Nudge(self.wake.clone())
+        self.nudge.clone()
     }
 }
 
@@ -87,7 +112,7 @@ impl Drop for SpotifastSource {
     /// Waits for the worker so that no child process is left behind. It notices within 50 ms.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        let _ = self.wake.send(());
+        self.nudge.read_now();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -96,6 +121,7 @@ impl Drop for SpotifastSource {
 
 struct Worker {
     configured_exe: Option<PathBuf>,
+    has_session: Arc<AtomicBool>,
     latest: Arc<Mutex<Option<Snapshot>>>,
     events: mpsc::Sender<Event>,
     stop: Arc<AtomicBool>,
@@ -104,13 +130,18 @@ struct Worker {
 
 impl Worker {
     fn run(mut self, woken: &mpsc::Receiver<()>) {
+        let mut change_announced = false;
         while !self.stop.load(Ordering::Relaxed) {
-            let interval = self.read();
+            let mut interval = self.read();
+            if change_announced {
+                interval = interval.min(interval::AFTER_CHANGE);
+            }
+            change_announced = false;
             let gap_end = Instant::now() + MIN_CALL_GAP;
             match woken.recv_timeout(interval) {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return,
-                Ok(()) => {}
+                Ok(()) => change_announced = true,
             }
             // Let the rest of a burst arrive, then answer all of it with one read.
             while !self.stop.load(Ordering::Relaxed) {
@@ -147,7 +178,8 @@ impl Worker {
         match result {
             Ok(now_playing) => {
                 let snapshot = now_playing.into_snapshot(finished);
-                let interval = interval_for(snapshot.state);
+                let has_session = self.has_session.load(Ordering::Relaxed);
+                let interval = interval_for(snapshot.state, has_session);
                 self.failures = 0;
                 self.publish(Some(snapshot));
                 interval
@@ -161,7 +193,7 @@ impl Worker {
     fn not_running(&mut self) -> Duration {
         self.failures = 0;
         self.publish(None);
-        NOT_RUNNING_INTERVAL
+        interval::NOT_RUNNING
     }
 
     fn failed(&mut self, problem: String) -> Duration {
@@ -170,7 +202,7 @@ impl Worker {
         if self.failures >= FAILURES_BEFORE_CLEARING {
             self.publish(None);
         }
-        IDLE_INTERVAL
+        interval::IDLE
     }
 
     fn publish(&self, snapshot: Option<Snapshot>) {
@@ -184,9 +216,11 @@ impl Worker {
     }
 }
 
-fn interval_for(state: PlayState) -> Duration {
-    match state {
-        PlayState::Playing => PLAYING_INTERVAL,
-        PlayState::Paused | PlayState::Stopped => IDLE_INTERVAL,
+fn interval_for(state: PlayState, has_session: bool) -> Duration {
+    match (state, has_session) {
+        (PlayState::Playing, true) => interval::PLAYING_WITH_SESSION,
+        (PlayState::Playing, false) => interval::PLAYING,
+        (PlayState::Paused | PlayState::Stopped, true) => interval::IDLE_WITH_SESSION,
+        (PlayState::Paused | PlayState::Stopped, false) => interval::IDLE,
     }
 }

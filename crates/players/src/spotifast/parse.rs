@@ -222,6 +222,20 @@ mod tests {
     }
 
     #[test]
+    fn reads_a_real_sample() {
+        // Captured from Spotifast 0.19.0, with the text replaced by invented names.
+        let sample = loaded(include_str!("../../tests/fixtures/playing_v0.19.0.tsv"));
+        assert_eq!(sample.track.title, "Example Song (feat. Guest)");
+        assert_eq!(sample.track.duration, Duration::from_secs(160));
+        assert_eq!(sample.position, Duration::from_millis(24_948));
+        assert_eq!(
+            (sample.volume_percent, sample.repeat),
+            (89, Repeat::Context)
+        );
+        assert_eq!(sample.device, Some("Spotifast Soloist (00000000)".into()));
+    }
+
+    #[test]
     fn ignores_fields_added_later() {
         let longer = FULL.trim_end().to_owned() + "\tnew\tnewer\n";
         assert_eq!(loaded(&longer), loaded(FULL));

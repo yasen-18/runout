@@ -1,21 +1,28 @@
 //! Prints what is playing as it changes.
 //!
-//! `players-watch [--seconds N] [--source auto|spotifast|smtc] [--exe PATH] [--browsers]`
+//! `players-watch [--seconds N] [--source auto|spotifast|smtc] [--exe PATH] [--browsers]
+//! [--compare]`
+//!
+//! `--compare` adds a line every second with the position each source gives, for testing by hand
+//! whether they agree after a pause, seek, skip or minimise.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use runout_players::smtc::{AppFilter, SmtcSource};
 use runout_players::spotifast::SpotifastSource;
 use runout_players::{Art, Choice, Event, PlayerSource, Players, Reading, SourceId};
 
+const COMPARE_INTERVAL: Duration = Duration::from_secs(1);
+
 struct Options {
     seconds: u64,
     choice: Choice,
     exe: Option<PathBuf>,
     browsers: bool,
+    compare: bool,
 }
 
 fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -24,6 +31,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
         choice: Choice::Auto,
         exe: None,
         browsers: false,
+        compare: false,
     };
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -43,6 +51,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
             }
             "--exe" => options.exe = Some(value()?.into()),
             "--browsers" => options.browsers = true,
+            "--compare" => options.compare = true,
             _ => return Err(format!("unknown option {arg:?}")),
         }
     }
@@ -84,7 +93,26 @@ fn watch(options: Options) {
 
     let mut players = Players::new(sources, options.choice);
     log("nothing playing yet".to_owned());
-    while let Ok(event) = inbox.recv_timeout(end.saturating_duration_since(Instant::now())) {
+    let mut next_comparison = started + COMPARE_INTERVAL;
+    loop {
+        let now = Instant::now();
+        if now >= end {
+            break;
+        }
+        if options.compare && now >= next_comparison {
+            log(compare(players.readings(), now));
+            next_comparison += COMPARE_INTERVAL;
+        }
+        let wake_at = if options.compare {
+            next_comparison.min(end)
+        } else {
+            end
+        };
+        let event = match inbox.recv_timeout(wake_at.saturating_duration_since(now)) {
+            Ok(event) => event,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         match event {
             Event::Updated => {
                 if players.refresh() {
@@ -100,14 +128,35 @@ fn watch(options: Options) {
     log("done".to_owned());
 }
 
+fn name(source: &SourceId) -> &str {
+    match source {
+        SourceId::Spotifast => "cli",
+        SourceId::MediaSession(app) => app,
+    }
+}
+
+fn compare(readings: &[Reading], now: Instant) -> String {
+    let positions: Vec<String> = readings
+        .iter()
+        .map(|Reading { source, snapshot }| {
+            format!(
+                "{} {:?} {:.2} s (read {:.1} s ago)",
+                name(source),
+                snapshot.state,
+                snapshot.position_at(now).as_secs_f64(),
+                now.saturating_duration_since(snapshot.read_at)
+                    .as_secs_f64(),
+            )
+        })
+        .collect();
+    format!("compare: {}", positions.join(" | "))
+}
+
 fn describe(reading: Option<&Reading>) -> String {
     let Some(Reading { source, snapshot }) = reading else {
         return "nothing playing".to_owned();
     };
-    let source = match source {
-        SourceId::Spotifast => "spotifast",
-        SourceId::MediaSession(app) => app,
-    };
+    let source = name(source);
     let position = snapshot.position_at(Instant::now()).as_secs();
     let track = snapshot.track.clone().unwrap_or_default();
     let art = match &snapshot.art {

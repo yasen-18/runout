@@ -103,7 +103,13 @@ impl Worker {
             Ok(apartment) => apartment,
             Err(error) => return self.report("could not start Windows Runtime", &error),
         };
-        while let Err(error) = self.listen(inbox) {
+        loop {
+            let result = self.listen(inbox);
+            // Without us listening, Spotifast has to go back to reading regularly.
+            self.tell_spotifast(&[]);
+            let Err(error) = result else {
+                return;
+            };
             self.report("could not read media sessions", &error);
             self.publish(&[]);
             let retry_at = Instant::now() + RETRY_INTERVAL;
@@ -123,6 +129,7 @@ impl Worker {
         let manager = wait(|done| request.when(done))?;
         let _handlers = ManagerHandlers::register(&manager, &self.signals)?;
         let mut sessions = self.open_sessions(&manager, &[])?;
+        self.tell_spotifast(&sessions);
 
         loop {
             self.publish(&sessions);
@@ -135,11 +142,8 @@ impl Worker {
                 return Ok(());
             }
             if batch.contains(&Signal::Sessions) {
-                let had_spotifast = has_spotifast(&sessions);
                 sessions = self.open_sessions(&manager, &sessions)?;
-                if had_spotifast || has_spotifast(&sessions) {
-                    self.nudge_spotifast();
-                }
+                self.tell_spotifast(&sessions);
                 continue;
             }
             for session in &mut sessions {
@@ -147,8 +151,10 @@ impl Worker {
                 if !media_changed && !batch.contains(&Signal::Playback(session.key)) {
                     continue;
                 }
-                if session.source.is_spotifast_session() {
-                    self.nudge_spotifast();
+                if let Some(spotifast) = &self.spotifast
+                    && session.source.is_spotifast_session()
+                {
+                    spotifast.read_now();
                 }
                 self.read(session, media_changed);
             }
@@ -207,9 +213,12 @@ impl Worker {
         }
     }
 
-    fn nudge_spotifast(&self) {
+    fn tell_spotifast(&self, sessions: &[Watched]) {
         if let Some(spotifast) = &self.spotifast {
-            spotifast.read_now();
+            let exists = sessions
+                .iter()
+                .any(|session| session.source.is_spotifast_session());
+            spotifast.set_session_exists(exists);
         }
     }
 
@@ -230,12 +239,6 @@ impl Worker {
     fn report(&self, what: &str, error: &Error) {
         let _ = self.events.send(Event::Problem(format!("{what}: {error}")));
     }
-}
-
-fn has_spotifast(sessions: &[Watched]) -> bool {
-    sessions
-        .iter()
-        .any(|session| session.source.is_spotifast_session())
 }
 
 struct Watched {

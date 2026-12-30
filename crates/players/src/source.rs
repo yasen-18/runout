@@ -94,7 +94,8 @@ pub fn select(
 pub struct Players {
     sources: Vec<Box<dyn PlayerSource>>,
     choice: Choice,
-    current: Option<Reading>,
+    readings: Vec<Reading>,
+    current: Option<usize>,
 }
 
 impl Players {
@@ -102,6 +103,7 @@ impl Players {
         Self {
             sources,
             choice,
+            readings: Vec::new(),
             current: None,
         }
     }
@@ -111,23 +113,28 @@ impl Players {
     }
 
     pub fn current(&self) -> Option<&Reading> {
-        self.current.as_ref()
+        self.readings.get(self.current?)
+    }
+
+    /// Every source's latest reading, shown or not.
+    pub fn readings(&self) -> &[Reading] {
+        &self.readings
     }
 
     /// Takes in the latest readings. Returns true if what should be shown has changed; the
     /// stored position is corrected either way.
     pub fn refresh(&mut self) -> bool {
-        let mut readings: Vec<Reading> = self.sources.iter().flat_map(|s| s.readings()).collect();
-        let candidates: Vec<_> = readings
+        let previous = self.current().cloned();
+        self.readings = self.sources.iter().flat_map(|s| s.readings()).collect();
+        let candidates: Vec<_> = self
+            .readings
             .iter()
             .map(|reading| (&reading.source, reading.snapshot.state))
             .collect();
-        let previous = self.current.take();
         let previous_source = previous.as_ref().map(|reading| &reading.source);
-        let chosen = select(&self.choice, previous_source, &candidates);
-        self.current = chosen.map(|index| readings.swap_remove(index));
+        self.current = select(&self.choice, previous_source, &candidates);
 
-        match (&self.current, &previous) {
+        match (self.current(), &previous) {
             (Some(new), Some(old)) => {
                 new.source != old.source || new.snapshot.differs_from(&old.snapshot)
             }

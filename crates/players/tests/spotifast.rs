@@ -187,6 +187,33 @@ fn follows_the_app_and_never_overlaps_calls() {
 }
 
 #[test]
+fn reads_rarely_while_a_session_announces_changes() {
+    let mut fake = Fake::new("session", "playing");
+    let (events, _inbox) = mpsc::channel();
+    fake.open_app();
+    let source = SpotifastSource::start(Some(fake.exe.clone()), events);
+    source.nudge().set_session_exists(true);
+    wait_for(&source, Some(PlayState::Playing), Duration::from_secs(5));
+    // Long enough for the first read, the one for the new session, and its follow-up.
+    thread::sleep(Duration::from_millis(2500));
+    let settled = fake.calls().len();
+    thread::sleep(Duration::from_millis(2500));
+    assert_eq!(fake.calls().len(), settled, "should have gone quiet");
+
+    fake.set_mode("paused");
+    source.nudge().read_now();
+    wait_for(&source, Some(PlayState::Paused), Duration::from_secs(1));
+
+    // Losing the session brings regular reads back.
+    source.nudge().set_session_exists(false);
+    fake.set_mode("playing");
+    wait_for(&source, Some(PlayState::Playing), Duration::from_secs(5));
+    let before = fake.calls().len();
+    thread::sleep(Duration::from_millis(2500));
+    assert!(fake.calls().len() > before);
+}
+
+#[test]
 fn does_not_run_the_command_while_the_app_is_closed() {
     let fake = Fake::new("closed", "playing");
     let (events, inbox) = mpsc::channel();
