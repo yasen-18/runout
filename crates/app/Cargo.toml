@@ -1,0 +1,11 @@
+[package]
+name = "runout"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+runout-desktop = { path = "../desktop" }
+runout-players = { path = "../players" }
+runout-scene = { path = "../scene" }
+windows.workspace = true

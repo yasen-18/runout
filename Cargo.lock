@@ -155,6 +155,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "glam"
+version = "0.34.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b93da4f759d49f7398a60c73c09a2a417115ca8056950037a3a7a8fa236ae73c"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "gpu-allocator"
 version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -456,6 +465,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
+name = "runout"
+version = "0.0.1"
+dependencies = [
+ "runout-desktop",
+ "runout-players",
+ "runout-scene",
+ "windows",
+]
+
+[[package]]
 name = "runout-desktop"
 version = "0.0.1"
 dependencies = [
@@ -470,6 +489,18 @@ dependencies = [
 name = "runout-players"
 version = "0.0.1"
 dependencies = [
+ "windows",
+]
+
+[[package]]
+name = "runout-scene"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "pollster",
+ "runout-desktop",
+ "wgpu",
  "windows",
 ]
 
