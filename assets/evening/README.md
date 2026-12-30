@@ -39,3 +39,14 @@ The result is ready for the display (sRGB values). Write it to a `Unorm` target 
 - The white paper reflects 80% of the light and has no shine, so multiplying by a cover gives a printed cover, not a glowing one.
 - Fewer than five recent covers: the remaining sleeves are in the render as blank white paper.
 - A wide screen crops top and bottom, a 16:10 screen crops the sides. Quads can reach outside 0..1: the picture's top is above the image.
+
+## Checked on the final files
+
+`art/check.py`, which reads only these files, against pictures from Blender (steps of 255):
+
+| Compared with | Mean | 99.9% | Worst |
+|---|---|---|---|
+| Blender's tone curve on the same layers | 0.23 | 2 | 6 |
+| Blender's own full render | 0.39 | 5 | 44, on the brass knob |
+
+The second is larger because Blender cleans noise from the full picture and from each layer separately. Size of `wide/`: 21.7 MB.
