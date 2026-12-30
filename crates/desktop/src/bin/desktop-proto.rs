@@ -10,11 +10,12 @@ use runout_desktop::session::{Options, Place, Session};
 use runout_desktop::{explore, tree, win};
 
 const HELP: &str = "desktop-proto [--seconds N] [--transparent | --layered] [--fps-log]
-              [--ignore-coverage] [--fake-display-change] [--fake-device-loss]";
+              [--ignore-coverage] [--still] [--fake-display-change] [--fake-device-loss]";
 
 struct Arguments {
     seconds: u64,
     options: Options,
+    still: bool,
     fake_display_change: bool,
     fake_device_loss: bool,
 }
@@ -28,6 +29,7 @@ fn parse() -> Result<Arguments, Error> {
             pause_when_covered: true,
             log_fps: false,
         },
+        still: false,
         fake_display_change: false,
         fake_device_loss: false,
     };
@@ -38,6 +40,7 @@ fn parse() -> Result<Arguments, Error> {
             "--transparent" => parsed.options.mode = SurfaceMode::Visual,
             "--layered" => parsed.options.mode = SurfaceMode::Layered,
             "--fps-log" => parsed.options.log_fps = true,
+            "--still" => parsed.still = true,
             "--ignore-coverage" => parsed.options.pause_when_covered = false,
             "--fake-display-change" => parsed.fake_display_change = true,
             "--fake-device-loss" => parsed.fake_device_loss = true,
@@ -76,10 +79,14 @@ fn run(arguments: &Arguments) -> Result<(), Error> {
         "before attaching: {:.0} MB private",
         Usage::now().private_bytes as f64 / 1e6
     );
-    let mode = arguments.options.mode;
+    let (mode, still) = (arguments.options.mode, arguments.still);
     let mut session = Session::start(
         arguments.options,
-        Arc::new(move |_, _| Box::new(Disc::new(mode, 0.0))),
+        Arc::new(move |_, _| {
+            let mut disc = Disc::new(mode, 0.0);
+            disc.still = still;
+            Box::new(disc)
+        }),
     )?;
 
     // Skip start-up, which costs far more than steady drawing.

@@ -59,6 +59,8 @@ struct Resources {
 
 pub struct Disc {
     background: wgpu::Color,
+    /// Drawn once and then left alone, like a paused record.
+    pub still: bool,
     spin: Spin,
     previous: Option<Instant>,
     resources: Option<Resources>,
@@ -69,6 +71,7 @@ impl Disc {
     pub fn new(mode: SurfaceMode, angle: f64) -> Self {
         Self {
             background: background(mode),
+            still: false,
             spin: Spin { angle },
             previous: None,
             resources: None,
@@ -155,7 +158,9 @@ impl Scene for Disc {
             .map_or(Duration::ZERO, |previous| {
                 now.saturating_duration_since(previous)
             });
-        self.spin.advance(elapsed.min(LONGEST_STEP));
+        if !self.still {
+            self.spin.advance(elapsed.min(LONGEST_STEP));
+        }
 
         let uniform = Uniform::new(target.size, self.spin.angle());
         target
@@ -183,7 +188,11 @@ impl Scene for Disc {
         pass.draw(0..4, 0..1);
         drop(pass);
         target.queue.submit([encoder.finish()]);
-        Ok(Next::Vsync)
+        Ok(if self.still {
+            Next::WhenWoken
+        } else {
+            Next::Vsync
+        })
     }
 }
 
