@@ -143,6 +143,12 @@ impl Overlay {
             .create_command_encoder(&Default::default());
         self.renderer.draw(&mut encoder, &view, list);
         self.renderer.queue.submit([encoder.finish()]);
+        // Presenting while the GPU still draws makes Windows queue the frame at about twice the processor cost.
+        // The scene takes well under a frame, so waiting here is cheap. A lost device shows up on the next frame.
+        let _ = self
+            .renderer
+            .device
+            .poll(wgpu::PollType::wait_indefinitely());
         self.renderer.queue.present(frame);
     }
 

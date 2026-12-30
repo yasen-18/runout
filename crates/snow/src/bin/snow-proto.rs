@@ -120,7 +120,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if options.log && elapsed >= next_line {
             next_line += Duration::from_secs(1);
             println!(
-                "{:5.2}s frames {:4} landed {:5} settled {:6.0} px powder made {:5} ledges {} exposed {} events {}",
+                "{:5.2}s frames {:4} landed {:5} settled {:6.0} px powder made {:5} ledges {} exposed {} events {} CPU {} ms ours {} ms",
                 elapsed.as_secs_f32(),
                 layer.stats.frames,
                 layer.sim().landed(),
@@ -134,6 +134,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .filter(|l| !l.exposed.is_empty())
                     .count(),
                 layer.events_received(),
+                usage::cpu_time()?.as_millis(),
+                usage::thread_cpu_time()?.as_millis(),
             );
         }
     }
