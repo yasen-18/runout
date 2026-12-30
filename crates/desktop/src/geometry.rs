@@ -144,10 +144,7 @@ mod tests {
             left_monitor.relative_to(origin),
             Rect::new(0, 0, 2560, 1440)
         );
-        assert_eq!(
-            SCREEN.relative_to(origin),
-            Rect::new(2560, 300, 4480, 1500)
-        );
+        assert_eq!(SCREEN.relative_to(origin), Rect::new(2560, 300, 4480, 1500));
     }
 
     #[test]
