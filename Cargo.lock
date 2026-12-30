@@ -502,6 +502,7 @@ dependencies = [
  "runout-desktop",
  "wgpu",
  "windows",
+ "windows-numerics",
 ]
 
 [[package]]

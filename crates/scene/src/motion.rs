@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use crate::state::{Picture, State};
 
-/// Judged by eye from the reference video, a little slower than 33 1/3. Not measured: the video
-/// is not in the repository. This is the only place that sets it.
-pub const TURNS_PER_MINUTE: f64 = 28.0;
+/// Measured from the reference video by matching the label between frames: 24.5 to 25.4 in both
+/// rooms. This is the only place that sets it.
+pub const TURNS_PER_MINUTE: f64 = 25.0;
 pub const START_SECONDS: f64 = 0.6;
 pub const STOP_SECONDS: f64 = 0.8;
 pub const FADE: Duration = Duration::from_millis(330);
