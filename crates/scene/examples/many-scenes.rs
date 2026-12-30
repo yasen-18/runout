@@ -1,5 +1,5 @@
 //! Changes scene, view and background many times and prints memory, to find leaks.
-//! `cargo run --release -p runout-scene --example many-scenes -- [COUNT] [live]`
+//! `cargo run --release -p runout-scene --example many-scenes -- [COUNT] [ASSETS] [live]`
 //! With `live` in the real wallpaper window instead of offscreen, for at most 15 seconds. Quit
 //! Runout first.
 
@@ -18,7 +18,7 @@ use runout_scene::{Error, Framing, Handle, Look, Picture, RoomScene, SceneKind, 
 const LONGEST_LIVE_RUN: Duration = Duration::from_secs(15);
 
 fn cover(number: u32) -> Arc<Picture> {
-    let side = 640;
+    let side: u32 = 640;
     let pixels = (0..side * side).flat_map(|i| {
         let ring = ((i % side).abs_diff(side / 2) + (i / side).abs_diff(side / 2)) / 40;
         let shade = (ring * 40 + number * 37) as u8;
@@ -75,8 +75,8 @@ fn memory(number: u32, look: &Look) {
 fn main() -> Result<(), Error> {
     let mut arguments = std::env::args().skip(1);
     let count: u32 = arguments.next().map_or(Ok(30), |text| text.parse())?;
+    let assets: PathBuf = arguments.next().unwrap_or("assets".into()).into();
     let live = arguments.next().is_some_and(|word| word == "live");
-    let assets = PathBuf::from("assets");
     let looks = looks(&assets);
     println!("{} looks", looks.len());
     let handle = Handle::default();
@@ -134,6 +134,17 @@ fn run_offscreen(
         }
         memory(number, &look);
     }
+    // The graphics driver gives memory back only after a few seconds of drawing.
+    let rest = Instant::now();
+    while rest.elapsed() < Duration::from_secs(8) {
+        scene.draw(&screen.target(), &screen.view(), Instant::now())?;
+        screen.finish()?;
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    println!(
+        "eight seconds later: {} MB",
+        Usage::now().private_bytes >> 20
+    );
     println!(
         "most at any time: {most} MB, slowest draw call {:.1} ms",
         slowest.as_secs_f64() * 1e3

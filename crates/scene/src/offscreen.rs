@@ -8,6 +8,12 @@ use crate::Error;
 
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
+/// As in runout_desktop's `render.rs`, so that memory measured here means something.
+const MAX_BINDINGS: u32 = 10_000;
+/// A room's big pictures get memory of their own above this size and give it back with the room.
+/// With blocks of up to 64 MB, about 130 MB stay behind after a few changes of the room.
+const MEMORY_BLOCKS: std::ops::Range<u64> = 1024 * 1024..8 * 1024 * 1024;
+
 pub struct Offscreen {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -32,7 +38,13 @@ impl Offscreen {
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("offscreen"),
                 required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                memory_hints: wgpu::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: MEMORY_BLOCKS,
+                },
+                required_limits: wgpu::Limits {
+                    max_non_sampler_bindings: MAX_BINDINGS,
+                    ..Default::default()
+                },
                 ..Default::default()
             }))?;
         let complaint = Arc::new(Mutex::new(None));
