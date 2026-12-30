@@ -29,6 +29,9 @@ use runout_desktop::render::SurfaceMode;
 use runout_desktop::session::{self, Place, Session};
 use runout_desktop::{Waker, win};
 use runout_scene::{Handle, RoomScene, State};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
 
 use board::Board;
 use director::Director;
@@ -114,6 +117,7 @@ fn start(options: &Options) -> Result<(), Error> {
     log::open(settings.parent().ok_or("the settings file has no folder")?);
     log::record_panics();
     runout_desktop::log::send_to(log::write);
+    runout_scene::log::send_to(log::write);
     log::write(&format!("runout {} starts", env!("CARGO_PKG_VERSION")));
     let result = run(options, &names, &instance, settings);
     match &result {
@@ -155,6 +159,14 @@ fn run(
     let limit = options.seconds.map(|s| Duration::from_secs(s.into()));
     instance.watch(limit, &STOPPING, end_if_stuck)?;
 
+    // SAFETY: no preconditions.
+    let main_thread = unsafe { GetCurrentThreadId() };
+    board.store.listen(move || {
+        // Ends the wait below, so that changes are seen at once.
+        // SAFETY: carries no pointers, and fails harmlessly if the thread has ended.
+        let _ = unsafe { PostThreadMessageW(main_thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+    });
+
     let handle = Handle::default();
     // The first picture is already the chosen one.
     handle.set(State {
@@ -162,18 +174,19 @@ fn run(
         show_text: chosen.show_text,
         ..State::default()
     });
+    let mut mode = mode_for(chosen.background);
     let mut session = if options.no_room {
         None
     } else {
-        Some(start_session(options, assets, handle.clone())?)
+        Some(start_session(options, mode, &assets, &handle)?)
     };
     let waker = session.as_ref().map_or_else(Waker::default, Session::waker);
     let mut animations = system::animations_on();
     let spotifast = options.spotifast.clone().or(chosen.spotifast);
     // Dropped before the session, so that nothing wakes a renderer that is closing.
-    let director = Director::start(board.clone(), spotifast, animations, handle, waker)?;
+    let director = Director::start(board.clone(), spotifast, animations, handle.clone(), waker)?;
     // Without it the desktop still works.
-    let tray = Tray::start(&names.tray, board, instance.stopper()?)
+    let tray = Tray::start(&names.tray, board.clone(), instance.stopper()?)
         .inspect_err(|error| log::write(&format!("no icon: {error}")))
         .ok();
     if let Some(tray) = &tray
@@ -197,17 +210,24 @@ fn run(
         }
         STOPPING.load(Ordering::Acquire) || !director.is_running()
     };
-    match &mut session {
-        Some(session) => {
-            while !look_around(Some(session)) {
-                let far_off = Instant::now() + Duration::from_secs(3600);
-                session.run_until(far_off, |session| look_around(Some(session)));
-            }
-        }
-        None => {
-            while !look_around(None) {
-                win::pump(None, 1000);
-            }
+    while !look_around(session.as_ref()) {
+        let Some(running) = &mut session else {
+            win::pump(None, 1000);
+            continue;
+        };
+        let wanted = || mode_for(board.store.get().background);
+        let far_off = Instant::now() + Duration::from_secs(3600);
+        running.run_until(far_off, |session| {
+            wanted() != mode || look_around(Some(session))
+        });
+        if wanted() != mode {
+            mode = wanted();
+            log::write(&format!("starting over with {mode:?}"));
+            // The old windows have to go first.
+            drop(session.take());
+            let new = start_session(options, mode, &assets, &handle)?;
+            director.set_waker(new.waker());
+            session = Some(new);
         }
     }
     if !director.is_running() {
@@ -226,14 +246,29 @@ fn run(
     }
 }
 
-fn start_session(options: &Options, assets: PathBuf, handle: Handle) -> Result<Session, Error> {
+/// A see-through window makes Windows blend the whole screen for every frame. The room covers every
+/// pixel, so it does without.
+fn mode_for(background: bool) -> SurfaceMode {
+    if background {
+        SurfaceMode::Opaque
+    } else {
+        SurfaceMode::Visual
+    }
+}
+
+fn start_session(
+    options: &Options,
+    mode: SurfaceMode,
+    assets: &Path,
+    handle: &Handle,
+) -> Result<Session, Error> {
     let options = session::Options {
         place: Place::Desktop,
-        // The room covers every pixel.
-        mode: SurfaceMode::Opaque,
+        mode,
         pause_when_covered: !options.draw_when_covered,
         log_fps: false,
     };
+    let (assets, handle) = (assets.to_path_buf(), handle.clone());
     let scenes = move |_, _: &Waker| -> Box<dyn runout_desktop::Scene> {
         Box::new(RoomScene::new(assets.clone(), handle.clone()))
     };

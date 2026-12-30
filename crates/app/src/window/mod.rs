@@ -53,8 +53,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_GETMINMAXINFO, WM_HSCROLL, WM_MOUSEWHEEL, WM_NCCREATE,
     WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_QUERYUISTATE, WM_SETFOCUS, WM_SETICON, WM_USER,
     WM_VSCROLL, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WS_EX_NOACTIVATE, WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -78,7 +78,7 @@ const TBM_GETPOS: u32 = WM_USER;
 /// Lower numbers mean OK, Cancel and the like to Windows.
 const FIRST_ID: usize = 100;
 /// The icon's number in the program file, given by the build script.
-pub const ICON: PCWSTR = PCWSTR(1 as *const u16);
+pub const ICON: PCWSTR = PCWSTR(std::ptr::without_provenance(1));
 
 /// How far one notch of the wheel or an arrow of the scroll bar goes.
 const SCROLL_STEP: f32 = 40.0;

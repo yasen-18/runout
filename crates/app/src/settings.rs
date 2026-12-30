@@ -399,10 +399,12 @@ mod tests {
         changed.collect::<Vec<_>>().join("\n")
     }
 
+    type Copy = fn(&mut Settings, &Settings);
+
     #[test]
     fn each_bad_value_falls_back_alone() {
         let usual = Settings::default();
-        let cases: [(&str, fn(&mut Settings, &Settings)); 9] = [
+        let cases: [(&str, Copy); 9] = [
             ("scene", |to, from| to.scene = from.scene),
             ("framing", |to, from| to.framing = from.framing),
             ("background", |to, from| to.background = from.background),

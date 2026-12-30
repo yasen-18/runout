@@ -5,6 +5,9 @@ use std::time::{Duration, Instant};
 
 use runout_desktop::metrics::Usage;
 use runout_scene::Framing;
+use windows::Win32::System::Threading::{
+    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     IsWindowEnabled, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
 };
@@ -160,14 +163,18 @@ fn memory_of_the_open_and_the_closed_window() {
     let report = |what: &str| {
         let usage = Usage::now();
         let mb = |bytes: usize| bytes as f64 / 1e6;
+        // SAFETY: no preconditions.
+        let handles = unsafe {
+            [GR_GDIOBJECTS, GR_USEROBJECTS].map(|kind| GetGuiResources(GetCurrentProcess(), kind))
+        };
         println!(
-            "{what}: {:.1} MB private, {:.1} MB working set",
+            "{what}: {:.1} MB private, {:.1} MB working set, {handles:?} drawing and window handles",
             mb(usage.private_bytes),
             mb(usage.working_set)
         );
     };
     report("before");
-    for round in 1..=10 {
+    for round in 1..=40 {
         let for_window = board.clone();
         let thread = std::thread::spawn(move || {
             let opening = Opening {
@@ -177,7 +184,7 @@ fn memory_of_the_open_and_the_closed_window() {
             run(for_window, opening);
         });
         let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(800) {
+        while start.elapsed() < Duration::from_millis(400) {
             std::thread::sleep(Duration::from_millis(100));
             // As if the size slider was being moved.
             board.store.change(|settings| {

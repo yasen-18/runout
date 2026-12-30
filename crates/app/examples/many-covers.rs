@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let what = numbers.next().unwrap_or("both".into());
     let ready: Vec<_> = (0..8).map(cover).collect();
     win::use_physical_pixels()?;
-    let room = PathBuf::from("assets/evening/wide");
+    let assets = PathBuf::from("assets");
     let handle = Handle::default();
     handle.set(State {
         spinning: true,
@@ -46,7 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             pause_when_covered: false,
             log_fps: false,
         },
-        Arc::new(move |_, _| Box::new(RoomScene::new(room.clone(), for_scenes.clone()))),
+        Arc::new(move |_, _| Box::new(RoomScene::new(assets.clone(), for_scenes.clone()))),
     )?;
     let waker = session.waker();
     session.run_until(Instant::now() + Duration::from_secs(3), |_| false);

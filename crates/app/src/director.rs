@@ -27,6 +27,8 @@ pub enum Message {
     Photo(Art, Result<Arc<Picture>, Failure>),
     /// The user changed something.
     Settings,
+    /// The renderers have been replaced.
+    Waker(Waker),
     Animations(bool),
     EnergySaver(bool),
     Stop,
@@ -75,6 +77,10 @@ impl Director {
 
     pub fn set_animations(&self, on: bool) {
         let _ = self.messages.send(Message::Animations(on));
+    }
+
+    pub fn set_waker(&self, waker: Waker) {
+        let _ = self.messages.send(Message::Waker(waker));
     }
 
     /// False if it ended by itself, which only a panic can cause.
@@ -229,6 +235,8 @@ impl Worker {
             }
             Message::Photo(art, result) => self.hang_photo(&art, result),
             Message::Settings => self.follow_settings(),
+            // New renderers start with the current state, so there is nothing to catch up on.
+            Message::Waker(waker) => self.wake = Box::new(move || waker.wake()),
             Message::Animations(on) => {
                 log::write(&format!("animation effects: {on}"));
                 self.show.set_animations(on);

@@ -27,7 +27,11 @@ CloseApplications=no
 
 [Files]
 Source: "..\target\release\runout.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\assets\evening\wide\*"; DestDir: "{app}\assets\evening\wide"; Excludes: "*.md"; Flags: ignoreversion
+Source: "..\assets\*"; DestDir: "{app}\assets"; Excludes: "*.md,*.ico"; Flags: ignoreversion recursesubdirs
+
+[InstallDelete]
+; Pictures of earlier versions that this one no longer has.
+Type: filesandordirs; Name: "{app}\assets"
 
 [Icons]
 Name: "{autoprograms}\Runout"; Filename: "{app}\runout.exe"; Comment: "A record player on your desktop"
@@ -35,12 +39,19 @@ Name: "{autoprograms}\Runout"; Filename: "{app}\runout.exe"; Comment: "A record 
 [Run]
 Filename: "{app}\runout.exe"; Description: "Start Runout"; Flags: nowait postinstall skipifsilent
 
+[Registry]
+; Written only by the settings window. This removes it with the program and does nothing else.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Runout"; Flags: uninsdeletevalue dontcreatekey
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: none; ValueName: "Runout"; Flags: uninsdeletevalue dontcreatekey
+
 [UninstallRun]
 Filename: "{app}\runout.exe"; Parameters: "--quit"; Flags: runhidden; RunOnceId: "Quit"
 
 [UninstallDelete]
 Type: files; Name: "{localappdata}\Runout\log.txt"
 Type: files; Name: "{localappdata}\Runout\log.old.txt"
+Type: files; Name: "{localappdata}\Runout\settings.json"
+Type: files; Name: "{localappdata}\Runout\settings.json.new"
 Type: dirifempty; Name: "{localappdata}\Runout"
 
 [Code]

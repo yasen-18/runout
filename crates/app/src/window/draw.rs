@@ -48,7 +48,7 @@ const LINE: Colour = Colour(0x3A322C);
 const TEXT: Colour = Colour(0xF4ECE4);
 const QUIET: Colour = Colour(0xBDAFA3);
 /// Text of what cannot be used at the moment.
-const OFF: Colour = Colour(0x968A80);
+const OFF: Colour = Colour(0x9E9288);
 const AMBER: Colour = Colour(0xE3A45C);
 const ON_AMBER: Colour = Colour(0x1D1916);
 
