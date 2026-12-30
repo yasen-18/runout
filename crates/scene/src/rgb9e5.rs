@@ -9,8 +9,10 @@ pub fn decode(value: u32) -> [f32; 3] {
 }
 
 pub fn encode(colour: [f32; 3]) -> u32 {
-    // `max` also turns NaN into 0.
-    let colour = colour.map(|value| value.max(0.0).min(LARGEST));
+    let colour = colour.map(|value| {
+        // False for NaN too, which becomes 0.
+        if value > 0.0 { value.min(LARGEST) } else { 0.0 }
+    });
     let largest = colour.into_iter().fold(0.0, f32::max);
     let floor_log2 = (largest.to_bits() >> 23) as i32 - 127;
     let mut exponent = floor_log2.max(-16) + 16;

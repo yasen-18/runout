@@ -71,7 +71,8 @@ impl<'a> Rows<'a> {
     pub fn read(&self, y: u32, rows: &mut [u8]) -> Result<(), Error> {
         let stride = self.width.checked_mul(4).ok_or("picture too wide")?;
         let count = rows.len() / stride as usize;
-        if rows.len() % stride as usize != 0 || y as usize + count > self.height as usize {
+        if !rows.len().is_multiple_of(stride as usize) || y as usize + count > self.height as usize
+        {
             return Err("asked for rows outside the picture".into());
         }
         let part = WICRect {

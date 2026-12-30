@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use runout_desktop::metrics::Usage;
 use runout_desktop::scene::Scene;
 use runout_scene::image::save_png;
 use runout_scene::offscreen::Offscreen;
@@ -162,6 +163,16 @@ fn main() -> Result<(), Error> {
         started.elapsed().as_secs_f64() * 1e3
     );
 
+    let memory = |when: &str| {
+        println!(
+            "private memory {when}: {} MB",
+            Usage::now().private_bytes >> 20
+        );
+    };
+    if options.measure {
+        memory("once prepared");
+    }
+
     let (mut frames, mut full, mut parts, mut processor) = (vec![], vec![], vec![], vec![]);
     let real_start = Instant::now();
     let start = real_start;
@@ -209,6 +220,7 @@ fn main() -> Result<(), Error> {
         }
     }
     if options.measure {
+        memory("after the last frame");
         println!("GPU, copy and label:     {}", median(&mut frames));
         println!("GPU, full composite:     {}", median(&mut full));
         println!("GPU, part of composite:  {}", median(&mut parts));
