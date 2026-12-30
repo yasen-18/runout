@@ -60,12 +60,9 @@ fn append_to(path: &Path) -> io::Result<File> {
     OpenOptions::new().create(true).append(true).open(path)
 }
 
-/// Starts writing to the file as well. Without it the console still gets everything.
-pub fn open() {
-    let opened = std::env::var_os("LOCALAPPDATA")
-        .ok_or_else(|| io::Error::other("LOCALAPPDATA is not set"))
-        .and_then(|folder| Log::open(&PathBuf::from(folder).join("Runout"), MOST_BYTES));
-    match opened {
+/// Starts writing to a file in `folder` as well. Without it the console still gets everything.
+pub fn open(folder: &Path) {
+    match Log::open(folder, MOST_BYTES) {
         Ok(log) => *LOG.lock().unwrap_or_else(PoisonError::into_inner) = Some(log),
         Err(error) => write(&format!("no log file: {error}")),
     }

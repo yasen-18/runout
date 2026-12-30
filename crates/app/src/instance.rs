@@ -12,22 +12,31 @@ use windows::Win32::System::Threading::{
     ReleaseMutex, ResetEvent, SetEvent, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
-use windows::core::{BOOL, PCWSTR, Result, w};
+use windows::core::{BOOL, HSTRING, Result};
 
 /// How long closing may take before the program is ended by force.
 pub const CLOSING_LIMIT: Duration = Duration::from_secs(10);
 
 /// Names of the lock and of the event that asks its owner to stop. Both are per signed-in user.
-#[derive(Clone, Copy)]
 pub struct Names {
-    lock: PCWSTR,
-    quit: PCWSTR,
+    lock: HSTRING,
+    quit: HSTRING,
+    /// Of the class of the window that listens to other copies.
+    pub tray: String,
 }
 
-pub const NAMES: Names = Names {
-    lock: w!("Local\\Runout.Running"),
-    quit: w!("Local\\Runout.Quit"),
-};
+impl Names {
+    /// `None` for the usual copy. Tests use a name of their own, so that they never meet the
+    /// user's running copy.
+    pub fn new(test: Option<&str>) -> Self {
+        let name = test.map_or("Runout".into(), |test| format!("Runout.{test}"));
+        Self {
+            lock: format!("Local\\{name}.Running").into(),
+            quit: format!("Local\\{name}.Quit").into(),
+            tray: format!("{name}.Tray"),
+        }
+    }
+}
 
 fn handle(owned: &OwnedHandle) -> HANDLE {
     HANDLE(owned.as_raw_handle())
@@ -38,8 +47,8 @@ fn owned(handle: HANDLE) -> OwnedHandle {
     unsafe { OwnedHandle::from_raw_handle(handle.0) }
 }
 
-fn lock_named(name: PCWSTR, wait: Duration) -> Result<Option<OwnedHandle>> {
-    // SAFETY: the name is a static string.
+fn lock_named(name: &HSTRING, wait: Duration) -> Result<Option<OwnedHandle>> {
+    // SAFETY: the name is a valid string.
     let lock = owned(unsafe { CreateMutexW(None, false, name) }?);
     // SAFETY: the handle is open for the whole call.
     let result = unsafe { WaitForSingleObject(handle(&lock), wait.as_millis() as u32) };
@@ -57,17 +66,26 @@ pub struct Instance {
 
 impl Instance {
     /// `None` if another copy is running.
-    pub fn claim(names: Names) -> Result<Option<Self>> {
+    pub fn claim(names: &Names) -> Result<Option<Self>> {
         // `--quit` holds the lock for a moment after the old copy has gone.
-        let Some(lock) = lock_named(names.lock, Duration::from_millis(300))? else {
+        let Some(lock) = lock_named(&names.lock, Duration::from_millis(300))? else {
             return Ok(None);
         };
-        // SAFETY: the name is a static string.
-        let quit = owned(unsafe { CreateEventW(None, true, false, names.quit) }?);
+        // SAFETY: the name is a valid string.
+        let quit = owned(unsafe { CreateEventW(None, true, false, &names.quit) }?);
         // A `--quit` meant for the previous copy may have kept the event alive.
         // SAFETY: the handle is open.
         unsafe { ResetEvent(handle(&quit)) }?;
         Ok(Some(Self { lock, quit }))
+    }
+
+    /// Makes a function that asks this copy to stop, like `--quit` does.
+    pub fn stopper(&self) -> Result<impl Fn() + Send + 'static> {
+        let quit = self.quit.try_clone().map_err(windows::core::Error::from)?;
+        Ok(move || {
+            // SAFETY: the function owns the handle.
+            let _ = unsafe { SetEvent(handle(&quit)) };
+        })
     }
 
     /// Watches for a reason to stop. Then `stopping` turns true and the calling thread's message
@@ -135,16 +153,16 @@ pub enum Quit {
 }
 
 /// Asks the running copy to stop and waits for it.
-pub fn quit_running(names: Names) -> Result<Quit> {
-    // SAFETY: the name is a static string.
-    let Ok(quit) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, names.quit) }) else {
+pub fn quit_running(names: &Names) -> Result<Quit> {
+    // SAFETY: the name is a valid string.
+    let Ok(quit) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &names.quit) }) else {
         return Ok(Quit::WasNotRunning);
     };
     let quit = owned(quit);
     // SAFETY: the handle is open.
     unsafe { SetEvent(handle(&quit)) }?;
     let wait = CLOSING_LIMIT + Duration::from_secs(1);
-    match lock_named(names.lock, wait)? {
+    match lock_named(&names.lock, wait)? {
         Some(lock) => {
             // SAFETY: this thread has just been given the lock.
             unsafe { ReleaseMutex(handle(&lock)) }?;
@@ -159,20 +177,18 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    /// Not the real names, so that tests never stop the user's running copy.
-    const TEST: Names = Names {
-        lock: w!("Local\\Runout.Test.Running"),
-        quit: w!("Local\\Runout.Test.Quit"),
-    };
-
     #[test]
     fn one_copy_runs_until_asked_to_stop() {
         static STOPPING: AtomicBool = AtomicBool::new(false);
-        assert_eq!(quit_running(TEST), Ok(Quit::WasNotRunning));
+        let names = Names::new(Some("UnitTest"));
+        assert_eq!(quit_running(&names), Ok(Quit::WasNotRunning));
 
         let (claimed, ready) = std::sync::mpsc::channel();
         let first = std::thread::spawn(move || {
-            let instance = Instance::claim(TEST).expect("no error").expect("the lock");
+            let names = Names::new(Some("UnitTest"));
+            let instance = Instance::claim(&names)
+                .expect("no error")
+                .expect("the lock");
             instance.watch(None, &STOPPING, || {}).expect("watching");
             claimed.send(()).expect("test waits");
             while !STOPPING.load(Ordering::Acquire) {
@@ -180,18 +196,20 @@ mod tests {
             }
         });
         ready.recv().expect("claimed");
-        assert!(Instance::claim(TEST).expect("no error").is_none());
+        assert!(Instance::claim(&names).expect("no error").is_none());
         assert!(!STOPPING.load(Ordering::Acquire));
 
         let asked = Instant::now();
-        assert_eq!(quit_running(TEST), Ok(Quit::Closed));
+        assert_eq!(quit_running(&names), Ok(Quit::Closed));
         assert!(
             asked.elapsed() < Duration::from_secs(2),
             "the wait was not cut short"
         );
         first.join().expect("first copy");
         // The request was for the first copy only, and the lock is free again.
-        let second = Instance::claim(TEST).expect("no error").expect("the lock");
+        let second = Instance::claim(&names)
+            .expect("no error")
+            .expect("the lock");
         // SAFETY: the handle is open.
         let asked = unsafe { WaitForSingleObject(handle(&second.quit), 0) };
         assert_ne!(asked, WAIT_OBJECT_0);

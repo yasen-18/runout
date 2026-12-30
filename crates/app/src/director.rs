@@ -268,14 +268,10 @@ impl Worker {
         let choices = |s: &Settings| (s.scene, s.framing, s.background, s.size);
         if choices(&new) != choices(&old) {
             let photo = self.show.look().photo.clone();
-            let wanted = Look {
-                scene: new.scene,
-                framing: new.framing,
-                background: new.background,
-                size: new.size,
+            self.show.set_look(Look {
                 photo,
-            };
-            self.show.set_look(available(&self.board.assets, wanted));
+                ..look_for(&new, &self.board.assets)
+            });
         }
         if new.photo != old.photo {
             self.photo_failed = false;
@@ -322,6 +318,18 @@ impl Worker {
             let _ = messages.send(Message::Cover(art, result));
         });
     }
+}
+
+/// The look the user has chosen, without the photo, which has to be read first.
+pub fn look_for(settings: &Settings, assets: &Path) -> Look {
+    let wanted = Look {
+        scene: settings.scene,
+        framing: settings.framing,
+        background: settings.background,
+        size: settings.size,
+        photo: None,
+    };
+    available(assets, wanted)
 }
 
 /// The nearest look whose files are there. A room that cannot be opened would leave the desktop

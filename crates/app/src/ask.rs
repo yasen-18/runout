@@ -1,10 +1,7 @@
 //! Talking to someone who started the program without a console.
 
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-use windows::Win32::UI::WindowsAndMessaging::{
-    IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_YESNO, MESSAGEBOX_RESULT,
-    MESSAGEBOX_STYLE, MessageBoxW,
-};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
 use windows::core::{HSTRING, w};
 
 /// Windows gives this program no console of its own. With this, options typed in a terminal are
@@ -14,24 +11,14 @@ pub fn use_callers_console() {
     let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
-pub fn stop_running_one() -> bool {
-    show(
-        "Runout is already on your desktop.\n\nStop it?",
-        MB_YESNO | MB_ICONQUESTION,
-    ) == IDYES
-}
-
 pub fn tell_problem(problem: &str) {
-    show(problem, MB_OK | MB_ICONERROR);
-}
-
-fn show(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    // SAFETY: the strings outlive the call.
     unsafe {
         MessageBoxW(
             None,
-            &HSTRING::from(text),
+            &HSTRING::from(problem),
             w!("Runout"),
-            style | MB_SETFOREGROUND,
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
         )
-    }
+    };
 }

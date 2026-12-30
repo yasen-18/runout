@@ -44,8 +44,9 @@ impl Stats {
         }
     }
 
-    fn sample(&mut self, session: &Session) -> Sample {
-        let live = session.controls().map(|control| control.frames()).sum();
+    fn sample(&mut self, session: Option<&Session>) -> Sample {
+        let controls = session.into_iter().flat_map(Session::controls);
+        let live = controls.map(|control| control.frames()).sum();
         if live < self.live_frames {
             self.earlier_frames += self.live_frames;
         }
@@ -60,7 +61,7 @@ impl Stats {
     }
 
     /// Call often; prints once a second.
-    pub fn tick(&mut self, session: &Session) {
+    pub fn tick(&mut self, session: Option<&Session>) {
         // The caller wakes about once a second itself, so a little early is on time.
         if self.last.at.elapsed() + Duration::from_millis(20) < EVERY {
             return;
@@ -73,7 +74,7 @@ impl Stats {
         }
     }
 
-    pub fn finish(&mut self, session: &Session) {
+    pub fn finish(&mut self, session: Option<&Session>) {
         let sample = self.sample(session);
         if let Some(settled) = &self.settled {
             println!(
@@ -81,7 +82,7 @@ impl Stats {
                 (sample.at - settled.at).as_secs_f64(),
                 describe(settled, &sample),
                 self.most_private / 1_000_000,
-                session.rebuilds
+                session.map_or(0, |session| session.rebuilds)
             );
         }
     }
