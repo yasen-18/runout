@@ -12,6 +12,7 @@ pub mod resample;
 pub mod rgb9e5;
 pub mod room;
 pub mod scene;
+mod shrink;
 pub mod state;
 #[cfg(test)]
 mod synthetic;

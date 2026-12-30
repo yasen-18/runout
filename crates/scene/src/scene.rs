@@ -12,10 +12,12 @@ use crate::Error;
 use crate::geometry::{Area, Fit, Quad, longest_edge, quad_to_square, square_crop};
 use crate::motion::{Art, Changes, Fade, Motion, RECENT, Words};
 use crate::room::{MOST_LAYERS, Room};
+use crate::shrink;
 use crate::state::{Handle, Picture};
 use crate::text::{Style, Writer};
 
 /// Cover, label, picture and the recent covers.
+const MOST_SPARE: usize = 3;
 const PLANES: usize = 3 + RECENT;
 /// The picture, the cover's two states and the stack's two states.
 const ARTS: usize = 1 + 2 + 2 * RECENT;
@@ -148,7 +150,6 @@ struct Pipelines {
     label: wgpu::RenderPipeline,
     copy: wgpu::RenderPipeline,
     text: wgpu::RenderPipeline,
-    scale: wgpu::RenderPipeline,
 }
 
 struct Gpu {
@@ -167,6 +168,9 @@ struct Gpu {
     /// Covers now on the GPU, no larger than they appear.
     covers: Vec<(Arc<Picture>, wgpu::TextureView)>,
     cover_side: u32,
+    /// Textures of covers no longer shown, used again for the next ones: the driver is slow to give
+    /// memory back, so new textures for every song would add up.
+    spare: Vec<wgpu::Texture>,
     /// `None` until the covers are known.
     bindings: Option<wgpu::BindGroup>,
     /// The covers in `bindings`, in that order.
@@ -364,6 +368,7 @@ impl Gpu {
             picture: paper.clone(),
             paper,
             covers: Vec::new(),
+            spare: Vec::new(),
             cover_side: (largest_cover.ceil() as u32)
                 .next_multiple_of(64)
                 .clamp(64, 1024),
@@ -551,11 +556,15 @@ impl Gpu {
         if self.bindings.is_some() && self.bound == shown {
             return;
         }
-        self.covers.retain(|(cover, _)| {
+        let (kept, gone): (Vec<_>, Vec<_>) = self.covers.drain(..).partition(|(cover, _)| {
             shown
                 .iter()
                 .any(|art| art.0.as_ref().is_some_and(|art| Arc::ptr_eq(art, cover)))
         });
+        self.covers = kept;
+        for (_, view) in gone {
+            self.keep_for_later(view.texture().clone());
+        }
         let limit = target.device.limits().max_texture_dimension_2d;
         let mut views = vec![self.picture.clone()];
         for art in &shown {
@@ -578,10 +587,8 @@ impl Gpu {
             }
             let side = width.min(height).min(self.cover_side);
             let view = self.upload(target, picture, (side, side), square_crop(width, height));
-            if self.empty {
-                // The first frame may bring six covers at once and can afford to wait.
-                free_upload_memory(target);
-            }
+            // A few milliseconds once per song. Without it, the memory of several songs piles up.
+            free_upload_memory(target);
             self.covers.push((picture.clone(), view.clone()));
             views.push(view);
         }
@@ -613,81 +620,46 @@ impl Gpu {
 
     /// Puts part of a picture on the GPU at the wanted size, with mip levels.
     fn upload(
-        &self,
+        &mut self,
         target: &Target<'_>,
         picture: &Picture,
         size: (u32, u32),
         part: (DVec2, DVec2),
     ) -> wgpu::TextureView {
-        let Target { device, queue, .. } = *target;
-        let full = picture.size();
-        let original = mipped(device, "cover original", full);
-        write_layer(queue, &original, 0, full, picture.pixels());
-        let mut encoder = device.create_command_encoder(&Default::default());
-        self.fill_mips(device, &mut encoder, &original);
-        let whole = (DVec2::ZERO, DVec2::ONE);
-        let result = if size == full && part == whole {
-            original
-        } else {
-            // Shrinking from the original's mip levels avoids shimmer.
-            let result = mipped(device, "cover", size);
-            let source = original.create_view(&Default::default());
-            self.scale(device, &mut encoder, &source, &level(&result, 0), part);
-            self.fill_mips(device, &mut encoder, &result);
-            result
-        };
-        queue.submit([encoder.finish()]);
-        result.create_view(&Default::default())
-    }
-
-    fn fill_mips(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        texture: &wgpu::Texture,
-    ) {
-        for i in 1..texture.mip_level_count() {
-            let (from, to) = (level(texture, i - 1), level(texture, i));
-            self.scale(device, encoder, &from, &to, (DVec2::ZERO, DVec2::ONE));
-        }
-    }
-
-    fn scale(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        from: &wgpu::TextureView,
-        to: &wgpu::TextureView,
-        (offset, size): (DVec2, DVec2),
-    ) {
-        let values = [offset.x, offset.y, size.x, size.y].map(|value| value as f32);
-        let part = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("part"),
-            size: size_of_val(&values) as u64,
-            usage: wgpu::BufferUsages::UNIFORM,
-            mapped_at_creation: true,
-        });
-        if let Ok(mut mapped) = part.get_mapped_range_mut(..) {
-            mapped.copy_from_slice(bytemuck::cast_slice(&values));
-        }
-        part.unmap();
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scale"),
-            layout: &self.pipelines.scale.get_bind_group_layout(0),
-            entries: &[
-                view_entry(0, from),
-                sampler_entry(1, &self.art_sampler),
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: part.as_entire_binding(),
+        let texture = self.spare_or_new(target.device, size);
+        for (level, pixels) in (0..).zip(shrink::levels(picture, size, part)) {
+            let (width, height) = ((size.0 >> level).max(1), (size.1 >> level).max(1));
+            target.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    mip_level: level,
+                    ..texture.as_image_copy()
                 },
-            ],
-        });
-        let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
-        let mut pass = begin(encoder, "scale", to, clear, None);
-        pass.set_pipeline(&self.pipelines.scale);
-        pass.set_bind_group(0, &bindings, &[]);
-        pass.draw(0..3, 0..1);
+                &pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: None,
+                },
+                extent(width, height, 1),
+            );
+        }
+        texture.create_view(&Default::default())
+    }
+
+    /// The GPU works in order, so a texture can be filled again right after its last use.
+    fn spare_or_new(&mut self, device: &wgpu::Device, size: (u32, u32)) -> wgpu::Texture {
+        let fits = |texture: &wgpu::Texture| (texture.width(), texture.height()) == size;
+        match self.spare.iter().position(fits) {
+            Some(i) => self.spare.swap_remove(i),
+            None => mipped(device, size),
+        }
+    }
+
+    fn keep_for_later(&mut self, texture: wgpu::Texture) {
+        if self.spare.len() == MOST_SPARE {
+            self.spare.remove(0);
+        }
+        self.spare.push(texture);
     }
 
     fn time(&self, target: &Target<'_>) -> Result<Option<GpuTime>, Error> {
@@ -749,14 +721,12 @@ impl Pipelines {
                 cache: None,
             })
         };
-        let covers = wgpu::TextureFormat::Rgba8UnormSrgb;
         let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         Self {
             room: make("vertex", "fragment_room", Some(&layout), format, None),
             label: make("vertex", "fragment_label", Some(&layout), format, None),
             copy: make("vertex", "fragment_copy", None, format, None),
             text: make("vertex", "fragment_text", None, format, over),
-            scale: make("vertex_scale", "fragment_scale", None, covers, None),
         }
     }
 }
@@ -912,27 +882,17 @@ fn texture(
 }
 
 /// A picture with all its mip levels, still empty.
-fn mipped(device: &wgpu::Device, label: &str, size: (u32, u32)) -> wgpu::Texture {
+fn mipped(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
+        label: Some("cover"),
         size: extent(size.0, size.1, 1),
         mip_level_count: size.0.max(size.1).ilog2() + 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         texture_binding_view_dimension: None,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-    })
-}
-
-fn level(texture: &wgpu::Texture, level: u32) -> wgpu::TextureView {
-    texture.create_view(&wgpu::TextureViewDescriptor {
-        base_mip_level: level,
-        mip_level_count: Some(1),
-        ..Default::default()
     })
 }
 

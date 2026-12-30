@@ -42,6 +42,10 @@ fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
     return vec4f(corner * 2.0 - 1.0, 0.0, 1.0);
 }
 
+// Extra light on the cover on the stand, which faces away from the lamps and would be hard to make
+// out. Set so that its brightest parts match the reference.
+const STAND_LIGHT = vec3f(2.4, 2.7, 3.1);
+
 struct Spot {
     at: vec2f,
     // Change per pixel to the right and down, for choosing the mip level. Worked out rather than
@@ -131,7 +135,7 @@ fn shade(position: vec2f, mask: vec4f) -> vec4f {
     }
     // The picture areas are white in the room, so the colour there is light times art.
     if mask.r > 0.0 {
-        light *= mix(vec3f(1.0), cover(spot(0u, position)), mask.r);
+        light *= mix(vec3f(1.0), cover(spot(0u, position)) * STAND_LIGHT, mask.r);
     }
     if mask.g > 0.0 {
         let s = spot(1u, position);
@@ -186,31 +190,4 @@ fn fragment_text(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = vec2i(position.xy - room.text.xy);
     let share = mix(textureLoad(words, pixel, 0, 0).r, textureLoad(words, pixel, 1, 0).r, room.fade.z);
     return vec4f(0.95, 0.80, 0.64, 1.0) * share;
-}
-
-// ---------------------------------------------------------------- scaling covers
-
-struct Part {
-    offset: vec2f,
-    size: vec2f,
-}
-
-@group(0) @binding(0) var source: texture_2d<f32>;
-@group(0) @binding(1) var source_sampler: sampler;
-@group(0) @binding(2) var<uniform> part: Part;
-
-struct Scaled {
-    @builtin(position) position: vec4f,
-    @location(0) at: vec2f,
-}
-
-@vertex
-fn vertex_scale(@builtin(vertex_index) index: u32) -> Scaled {
-    let corner = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
-    return Scaled(vec4f(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0), part.offset + corner * part.size);
-}
-
-@fragment
-fn fragment_scale(in: Scaled) -> @location(0) vec4f {
-    return vec4f(textureSample(source, source_sampler, in.at).rgb, 1.0);
 }

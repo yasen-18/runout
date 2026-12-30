@@ -167,7 +167,12 @@ fn the_picture_matches_a_slow_reference() {
         let mut print = |colour: [f32; 3], share: f32| {
             light = [0, 1, 2].map(|c| light[c] * (1.0 + (colour[c] - 1.0) * share));
         };
-        print(ink(cover), f32::from(mask[0]) / 255.0);
+        // STAND_LIGHT in room.wgsl.
+        let lit = [2.4, 2.7, 3.1];
+        print(
+            [0, 1, 2].map(|c| ink(cover)[c] * lit[c]),
+            f32::from(mask[0]) / 255.0,
+        );
         print(ink(cover), f32::from(mask[1]) / 255.0);
         print(ink(PAPER), f32::from(mask[2]) / 255.0);
         if let Some(packed) = mask[3].checked_sub(1) {
