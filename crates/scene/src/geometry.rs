@@ -1,0 +1,244 @@
+//! Where things land on the screen.
+
+use glam::{DMat3, DVec2, DVec3};
+
+/// Four corners: top left, top right, bottom right, bottom left, as seen upright on the art.
+pub type Quad = [DVec2; 4];
+
+/// Fills the screen with the room and crops the overhang evenly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fit {
+    /// Screen pixels per source pixel.
+    pub scale: f64,
+    /// Source pixel at the screen's top left corner.
+    pub origin: DVec2,
+    source: DVec2,
+}
+
+impl Fit {
+    pub fn cover(source: (u32, u32), screen: (u32, u32)) -> Self {
+        let source = DVec2::new(f64::from(source.0), f64::from(source.1));
+        let screen = DVec2::new(f64::from(screen.0), f64::from(screen.1));
+        let scale = (screen / source).max_element();
+        Self {
+            scale,
+            origin: (source - screen / scale) / 2.0,
+            source,
+        }
+    }
+
+    /// From 0..1 room coordinates to screen pixels.
+    pub fn place(&self, point: DVec2) -> DVec2 {
+        (point * self.source - self.origin) * self.scale
+    }
+
+    /// From a share of the room's width to screen pixels.
+    pub fn length(&self, share: f64) -> f64 {
+        share * self.source.x * self.scale
+    }
+
+    pub fn place_quad(&self, quad: &Quad) -> Quad {
+        quad.map(|corner| self.place(corner))
+    }
+}
+
+/// The part of a picture to use on a square, as (offset, size) in 0..1: centred, no stretching.
+pub fn square_crop(width: u32, height: u32) -> (DVec2, DVec2) {
+    let size = DVec2::new(f64::from(width), f64::from(height));
+    let part = DVec2::splat(size.min_element()) / size;
+    ((DVec2::ONE - part) / 2.0, part)
+}
+
+/// Perspective transform from the unit square (y down) to a quad (Heckbert, 1989).
+/// `None` for a quad without area.
+fn square_to_quad(quad: &Quad) -> Option<DMat3> {
+    let [p0, p1, p2, p3] = *quad;
+    let (right, left) = (p1 - p2, p3 - p2);
+    let bend = p0 - p1 + p2 - p3;
+    let area = right.perp_dot(left);
+    if area.abs() < 1e-9 {
+        return None;
+    }
+    let g = bend.perp_dot(left) / area;
+    let h = right.perp_dot(bend) / area;
+    Some(DMat3::from_cols(
+        (p1 - p0 + g * p1).extend(g),
+        (p3 - p0 + h * p3).extend(h),
+        p0.extend(1.0),
+    ))
+}
+
+/// Perspective transform from the plane of `quad` to 0..1 art coordinates.
+pub fn quad_to_square(quad: &Quad) -> Option<DMat3> {
+    let forward = square_to_quad(quad)?;
+    (forward.determinant().abs() > 1e-9).then(|| forward.inverse())
+}
+
+pub fn project(matrix: &DMat3, point: DVec2) -> DVec2 {
+    let DVec3 { x, y, z } = *matrix * point.extend(1.0);
+    DVec2::new(x / z, y / z)
+}
+
+/// Whole-pixel rectangle: left, top, width, height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Area {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Area {
+    pub fn full(screen: (u32, u32)) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: screen.0,
+            height: screen.1,
+        }
+    }
+
+    /// Smallest area around the points, `margin` wider on every side and cut to the screen.
+    /// `None` if nothing of it is on screen.
+    pub fn around(
+        points: impl IntoIterator<Item = DVec2>,
+        margin: f64,
+        screen: (u32, u32),
+    ) -> Option<Self> {
+        let (low, high) = points.into_iter().fold(
+            (DVec2::INFINITY, DVec2::NEG_INFINITY),
+            |(low, high), point| (low.min(point), high.max(point)),
+        );
+        let limit = DVec2::new(f64::from(screen.0), f64::from(screen.1));
+        let low = (low - margin).floor().clamp(DVec2::ZERO, limit);
+        let high = (high + margin).ceil().clamp(DVec2::ZERO, limit);
+        let size = high - low;
+        (size.x >= 1.0 && size.y >= 1.0).then_some(Self {
+            x: low.x as u32,
+            y: low.y as u32,
+            width: size.x as u32,
+            height: size.y as u32,
+        })
+    }
+
+    pub fn overlap(&self, other: &Self) -> Option<Self> {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let right = (self.x + self.width).min(other.x + other.width);
+        let bottom = (self.y + self.height).min(other.y + other.height);
+        (x < right && y < bottom).then(|| Self {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        })
+    }
+}
+
+/// Longest edge of a quad.
+pub fn longest_edge(quad: &Quad) -> f64 {
+    (0..4)
+        .map(|i| quad[i].distance(quad[(i + 1) % 4]))
+        .fold(0.0, f64::max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SKEWED: Quad = [
+        DVec2::new(102.0, 40.0),
+        DVec2::new(371.0, 21.0),
+        DVec2::new(355.0, 412.0),
+        DVec2::new(77.0, 380.0),
+    ];
+
+    #[test]
+    fn corners_land_on_the_corners_of_the_art() {
+        let matrix = quad_to_square(&SKEWED).expect("quad has area");
+        let wanted = [DVec2::ZERO, DVec2::X, DVec2::ONE, DVec2::Y];
+        for (corner, wanted) in SKEWED.iter().zip(wanted) {
+            assert!(project(&matrix, *corner).distance(wanted) < 1e-9);
+        }
+    }
+
+    #[test]
+    fn diagonals_cross_in_the_middle_of_the_art() {
+        // In a perspective view the middle of the art is where the diagonals cross, not the
+        // average of the corners.
+        let [a, b, c, d] = SKEWED;
+        let along = (b - a).perp_dot(d - b) / (c - a).perp_dot(d - b);
+        let crossing = a + (c - a) * along;
+        let matrix = quad_to_square(&SKEWED).expect("quad has area");
+        assert!(project(&matrix, crossing).distance(DVec2::splat(0.5)) < 1e-9);
+    }
+
+    #[test]
+    fn a_quad_without_area_is_refused() {
+        let line = [DVec2::ZERO, DVec2::X, DVec2::X * 2.0, DVec2::X * 3.0];
+        assert!(quad_to_square(&line).is_none());
+        assert!(quad_to_square(&[DVec2::ONE; 4]).is_none());
+    }
+
+    #[test]
+    fn a_taller_screen_crops_the_sides_evenly() {
+        let fit = Fit::cover((2560, 1440), (1920, 1200));
+        assert!((fit.scale - 1200.0 / 1440.0).abs() < 1e-12);
+        assert!((fit.origin - DVec2::new(128.0, 0.0)).length() < 1e-9);
+        assert!((fit.place(DVec2::splat(0.5)) - DVec2::new(960.0, 600.0)).length() < 1e-9);
+    }
+
+    #[test]
+    fn a_wider_screen_crops_top_and_bottom_evenly() {
+        let fit = Fit::cover((2560, 1440), (3440, 1440));
+        assert!((fit.scale - 3440.0 / 2560.0).abs() < 1e-12);
+        assert_eq!(fit.origin.x, 0.0);
+        let top = fit.place(DVec2::ZERO).y;
+        let bottom = fit.place(DVec2::ONE).y;
+        assert!(top < 0.0 && (top + (bottom - 1440.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_wide_picture_is_cropped_not_squeezed() {
+        let (offset, size) = square_crop(400, 200);
+        assert_eq!(offset, DVec2::new(0.25, 0.0));
+        assert_eq!(size, DVec2::new(0.5, 1.0));
+        assert_eq!(square_crop(64, 64), (DVec2::ZERO, DVec2::ONE));
+    }
+
+    #[test]
+    fn overlap_is_the_shared_part() {
+        let area = |x, y, width, height| Area {
+            x,
+            y,
+            width,
+            height,
+        };
+        assert_eq!(
+            area(0, 0, 10, 10).overlap(&area(6, 4, 10, 3)),
+            Some(area(6, 4, 4, 3))
+        );
+        assert_eq!(area(0, 0, 10, 10).overlap(&area(10, 0, 5, 5)), None);
+    }
+
+    #[test]
+    fn areas_stay_on_the_screen() {
+        let area = Area::around(
+            [DVec2::new(-20.0, 4.5), DVec2::new(30.2, 900.0)],
+            2.0,
+            (100, 50),
+        );
+        assert_eq!(
+            area,
+            Some(Area {
+                x: 0,
+                y: 2,
+                width: 33,
+                height: 48
+            })
+        );
+        assert_eq!(
+            Area::around([DVec2::splat(-50.0), DVec2::splat(-10.0)], 2.0, (100, 50)),
+            None
+        );
+    }
+}

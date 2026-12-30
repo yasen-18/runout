@@ -1,0 +1,227 @@
+//! Draws the room to a PNG without a window, with invented covers.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use runout_desktop::scene::Scene;
+use runout_scene::image::save_png;
+use runout_scene::offscreen::Offscreen;
+use runout_scene::{Error, Handle, Picture, RoomScene, State};
+
+const USAGE: &str = "scene-shot [--folder assets/evening/wide] [--out target/proto/scene.png]
+  --size 1920x1200   screen size
+  --time 2           seconds after the start
+  --change 1.8       change the track at this time
+  --recent 5         recent covers
+  --no-cover         plain paper on the stand
+  --paused           record at rest
+  --still            animation off
+  --title, --artist  text
+  --measure          also print GPU and processor time per frame, at 60 frames a second";
+
+struct Options {
+    folder: PathBuf,
+    out: PathBuf,
+    size: (u32, u32),
+    time: f64,
+    change: Option<f64>,
+    recent: usize,
+    cover: bool,
+    spinning: bool,
+    animate: bool,
+    title: String,
+    artist: String,
+    measure: bool,
+}
+
+fn options() -> Result<Options, Error> {
+    let mut options = Options {
+        folder: "assets/evening/wide".into(),
+        out: "target/proto/scene.png".into(),
+        size: (1920, 1200),
+        time: 2.0,
+        change: None,
+        recent: 5,
+        cover: true,
+        spinning: true,
+        animate: true,
+        title: "Paper Lanterns".into(),
+        artist: "The Quiet Hours".into(),
+        measure: false,
+    };
+    let mut arguments = std::env::args().skip(1);
+    while let Some(name) = arguments.next() {
+        let mut value = || arguments.next().ok_or(format!("{name} needs a value"));
+        match name.as_str() {
+            "--folder" => options.folder = value()?.into(),
+            "--out" => options.out = value()?.into(),
+            "--size" => {
+                let size = value()?;
+                let (width, height) = size.split_once('x').ok_or("--size needs WxH")?;
+                options.size = (width.parse()?, height.parse()?);
+                if !(1..=8192).contains(&options.size.0) || !(1..=8192).contains(&options.size.1) {
+                    return Err("--size is out of range".into());
+                }
+            }
+            "--time" => options.time = value()?.parse::<f64>()?.clamp(0.0, 600.0),
+            "--change" => options.change = Some(value()?.parse()?),
+            "--recent" => options.recent = value()?.parse()?,
+            "--no-cover" => options.cover = false,
+            "--paused" => options.spinning = false,
+            "--still" => options.animate = false,
+            "--title" => options.title = value()?,
+            "--artist" => options.artist = value()?,
+            "--measure" => options.measure = true,
+            _ => return Err(format!("unknown option {name}\n{USAGE}").into()),
+        }
+    }
+    Ok(options)
+}
+
+/// Invented covers: flat shapes in two or three colours, each clearly different and not symmetric.
+fn cover(kind: usize) -> Arc<Picture> {
+    // One is not square, to show the cropping.
+    let (width, height) = if kind == 2 { (900, 600) } else { (640, 640) };
+    let palettes: [[[f32; 3]; 3]; 7] = [
+        [[0.13, 0.27, 0.33], [0.93, 0.66, 0.32], [0.94, 0.90, 0.80]],
+        [[0.72, 0.22, 0.16], [0.95, 0.84, 0.66], [0.14, 0.12, 0.16]],
+        [[0.88, 0.84, 0.74], [0.18, 0.36, 0.32], [0.82, 0.42, 0.24]],
+        [[0.10, 0.10, 0.12], [0.62, 0.62, 0.66], [0.80, 0.24, 0.30]],
+        [[0.30, 0.44, 0.62], [0.95, 0.92, 0.86], [0.12, 0.18, 0.30]],
+        [[0.86, 0.60, 0.20], [0.36, 0.16, 0.14], [0.96, 0.88, 0.70]],
+        [[0.36, 0.22, 0.40], [0.90, 0.58, 0.60], [0.98, 0.90, 0.78]],
+    ];
+    let [ground, shape, accent] = palettes[kind % palettes.len()];
+    let mut pixels = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let u = (x as f32 - (width - height) as f32 / 2.0) / height as f32;
+            let v = y as f32 / height as f32;
+            let circle = |cx: f32, cy: f32, r: f32| (u - cx).hypot(v - cy) < r;
+            let (in_shape, in_accent) = match kind % 4 {
+                0 => (circle(0.62, 0.40, 0.25), v > 0.70 + 0.04 * (u * 9.0).sin()),
+                1 => (u + v * 0.6 > 0.95, circle(0.30, 0.30, 0.14)),
+                2 => ((v * 9.0).fract() < 0.5 && u > 0.35, u < 0.22),
+                _ => (
+                    circle(0.45, 0.60, 0.33) && !circle(0.52, 0.55, 0.24),
+                    v < 0.12 && u < 0.6,
+                ),
+            };
+            let colour = if in_accent {
+                accent
+            } else if in_shape {
+                shape
+            } else {
+                ground
+            };
+            pixels.extend(colour.map(|value| (value * 255.0) as u8));
+            pixels.push(255);
+        }
+    }
+    Arc::new(Picture::new(width as u32, height as u32, pixels).expect("size matches"))
+}
+
+fn median(values: &mut [f64]) -> String {
+    values.sort_by(f64::total_cmp);
+    match values.len() {
+        0 => "none".into(),
+        n => format!(
+            "median {:.3}, 95% {:.3} ms ({n} frames)",
+            values[n / 2],
+            values[(n * 95 / 100).min(n - 1)]
+        ),
+    }
+}
+
+fn main() -> Result<(), Error> {
+    let options = options()?;
+    let handle = Handle::default();
+    handle.set(State {
+        spinning: options.spinning,
+        cover: options.cover.then(|| cover(0)),
+        recent: (1..=options.recent.min(6)).map(cover).collect(),
+        title: options.title.clone(),
+        artist: options.artist.clone(),
+        animate: options.animate,
+        drift_light: true,
+    });
+
+    let screen = Offscreen::new(options.size)?;
+    let view = screen.view();
+    let mut scene = RoomScene::new(options.folder.clone(), handle.clone());
+    if options.measure {
+        scene.measure();
+    }
+    let started = Instant::now();
+    scene.prepare(&screen.target())?;
+    screen.finish()?;
+    println!(
+        "{}, prepared in {:.0} ms",
+        screen.adapter,
+        started.elapsed().as_secs_f64() * 1e3
+    );
+
+    let (mut frames, mut full, mut parts, mut processor) = (vec![], vec![], vec![], vec![]);
+    let real_start = Instant::now();
+    let start = real_start;
+    let mut changed = false;
+    let mut worst = Duration::ZERO;
+    let last = (options.time * 60.0).round() as u32;
+    for frame in 0..=last {
+        let time = f64::from(frame) / 60.0;
+        if !changed && options.change.is_some_and(|change| time >= change) {
+            changed = true;
+            handle.update(|state| {
+                if let Some(old) = state.cover.replace(cover(6)) {
+                    state.recent.insert(0, old);
+                    state.recent.truncate(5);
+                }
+                state.title = "Late Train Home".into();
+                state.artist = "Marrow & Pine".into();
+            });
+        }
+        if options.measure {
+            // Real pacing, so that the GPU runs at the speed it would have in use.
+            let due = real_start + Duration::from_secs_f64(time);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+        let before = Instant::now();
+        scene.draw(
+            &screen.target(),
+            &view,
+            start + Duration::from_secs_f64(time),
+        )?;
+        let spent = before.elapsed();
+        screen.finish()?;
+        if options.measure
+            && frame > 5
+            && let Some(time) = scene.gpu_time(&screen.target())?
+        {
+            worst = worst.max(spent);
+            processor.push(spent.as_secs_f64() * 1e3);
+            match time.composite {
+                Some((composite, share)) if share >= 1.0 => full.push(composite),
+                Some((composite, _)) => parts.push(composite),
+                None => {}
+            }
+            frames.push(time.frame);
+        }
+    }
+    if options.measure {
+        println!("GPU, copy and label:     {}", median(&mut frames));
+        println!("GPU, full composite:     {}", median(&mut full));
+        println!("GPU, part of composite:  {}", median(&mut parts));
+        println!(
+            "processor, draw call:    {}, worst {:.1} ms",
+            median(&mut processor),
+            worst.as_secs_f64() * 1e3
+        );
+    }
+    if let Some(folder) = options.out.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    save_png(&options.out, options.size, &screen.read()?)?;
+    println!("{}", options.out.display());
+    Ok(())
+}

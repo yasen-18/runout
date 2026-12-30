@@ -6,7 +6,12 @@ publish.workspace = true
 
 [dependencies]
 runout-desktop = { path = "../desktop" }
-windows.workspace = true
+# Extra features: text drawing, PNG reading and writing, and scene.json.
+windows = { workspace = true, features = [
+  "Data_Json", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Imaging", "Win32_System_Com_StructuredStorage",
+] }
+windows-numerics = "0.3"
 wgpu.workspace = true
 pollster.workspace = true
 bytemuck.workspace = true
