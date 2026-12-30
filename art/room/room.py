@@ -1,16 +1,25 @@
-"""Builds and renders the evening room. blender -b -P room.py -- OUT.png [WIDTH] [SAMPLES]"""
+"""Builds and renders the evening room, 16:9. Normally started by art/build.py.
+
+blender -b -P room.py -- OUT_DIR HEIGHT SAMPLES [THREADS]
+
+Writes to OUT_DIR: light_<group>.exr (linear, denoised), mask0..2.exr, full.png (Blender's own picture) and geometry.json.
+"""
+import json
 import math
-import random
 import sys
+from pathlib import Path
 
 import bpy
+from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Vector
 
 argv = sys.argv[sys.argv.index("--") + 1:]
-OUT = argv[0]
-WIDTH = int(argv[1]) if len(argv) > 1 else 960
-SAMPLES = int(argv[2]) if len(argv) > 2 else 48
-random.seed(7)
+OUT = Path(argv[0]).resolve()
+HEIGHT, SAMPLES = int(argv[1]), int(argv[2])
+THREADS = int(argv[3]) if len(argv) > 3 else 8
+GROUPS = ("left", "lamp", "right", "strip", "ceiling")
+MASKS = ("mask0", "mask1", "mask2")
+OUT.mkdir(parents=True, exist_ok=True)
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 scene = bpy.context.scene
@@ -119,26 +128,16 @@ def vinyl():
     return m
 
 
-def artwork(name, a, b_, c, scale, seed):
-    """Invented abstract cover, standing in until the app draws the real one."""
-    m = material(name, a, 0.55, Coat_Weight=0.15, Coat_Roughness=0.3)
-    n, l, b = nodes(m)
-    co = n.new("ShaderNodeTexCoord")
-    noise = n.new("ShaderNodeTexNoise")
-    noise.noise_dimensions = "4D"
-    noise.inputs["W"].default_value = seed
-    noise.inputs["Scale"].default_value = scale
-    noise.inputs["Detail"].default_value = 3
-    noise.inputs["Distortion"].default_value = 2.2
-    ramp = n.new("ShaderNodeValToRGB")
-    e = ramp.color_ramp.elements
-    e[0].position, e[0].color = 0.32, (*a, 1)
-    e[1].position, e[1].color = 0.68, (*c, 1)
-    mid = e.new(0.5)
-    mid.color = (*b_, 1)
-    l.new(co.outputs["Generated"], noise.inputs["Vector"])
-    l.new(noise.outputs["Fac"], ramp.inputs["Fac"])
-    l.new(ramp.outputs["Color"], b.inputs["Base Color"])
+def art_paper(name, mask, channel):
+    """Plain white where the app puts a picture: the render then holds only the light falling on it.
+
+    No shine, because the app multiplies this area by the picture's colours. The mask pass marks where it is visible.
+    """
+    m = material(name, (0.8, 0.8, 0.8), 1.0, Specular_IOR_Level=0.0)
+    n, _, _ = nodes(m)
+    aov = n.new("ShaderNodeOutputAOV")
+    aov.aov_name = mask
+    aov.inputs["Color"].default_value = [float(i == channel) for i in range(3)] + [1.0]
     return m
 
 
@@ -225,6 +224,41 @@ def tube(name, points, radius, mat, handles="AUTO"):
     return ob
 
 
+QUADS = {}
+
+
+def art_face(name, ob, corners, mat):
+    """A picture area lying on `ob`. Corners in its local space: top-left, top-right, bottom-right, bottom-left."""
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(corners, [], [(3, 2, 1, 0)])
+    mesh.materials.append(mat)
+    face = bpy.data.objects.new(name, mesh)
+    face.location, face.rotation_euler = ob.location, ob.rotation_euler
+    scene.collection.objects.link(face)
+    QUADS[name] = (face, corners)
+
+
+def rail(name, half, width, depth, at, angle, mat):
+    """One side of a picture frame, cut at 45 degrees so that four of them meet without gaps.
+
+    `half` is half the inner length, `at` the middle of the inner edge. Grain runs along the rail.
+    """
+    c = 0.0015
+    y = depth / 2
+    profile = [(0, y), (0, c - y), (c, -y), (width - c, -y), (width, c - y), (width, y)]
+    k = len(profile)
+    verts = [(side * (half + d), py, d) for side in (-1, 1) for d, py in profile]
+    faces = [(i, (i + 1) % k, k + (i + 1) % k, k + i) for i in range(k)]
+    faces += [tuple(range(k))[::-1], tuple(range(k, 2 * k))]
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], faces)
+    mesh.materials.append(mat)
+    ob = bpy.data.objects.new(name, mesh)
+    ob.location, ob.rotation_euler = at, (0, angle, 0)
+    scene.collection.objects.link(ob)
+    return ob
+
+
 # Room
 WALL_Y = 0.5
 box("desk", (5, 2.6, 0.05), (0, WALL_Y - 1.3, -0.025), DESK)
@@ -243,8 +277,9 @@ for i, z in enumerate((0.0, 0.0062, 0.0124)):
 disc("mat", 0.148, 0.002, (C.x, C.y, TOP + 0.017), BLACK)
 R_TOP = TOP + 0.0205
 record = disc("record", 0.1505, 0.0022, (C.x, C.y, R_TOP - 0.0011), vinyl(), 0.0006)
-disc("label", 0.0465, 0.0006, (C.x, C.y, R_TOP + 0.0002),
-     artwork("label_art", (0.02, 0.03, 0.045), (0.25, 0.3, 0.32), (0.75, 0.68, 0.55), 2.2, 3.0))
+LABEL_R = 0.0465
+label = disc("label", LABEL_R, 0.0006, (C.x, C.y, R_TOP + 0.0002), art_paper("label_art", "mask0", 1))
+QUADS["label"] = (label, [(x * LABEL_R, y * LABEL_R, 0.0003) for x, y in ((-1, 1), (1, 1), (1, -1), (-1, -1))])
 disc("spindle", 0.0032, 0.014, (C.x, C.y, R_TOP + 0.006), ALU, 0.001)
 
 P = Vector((0.158, 0.105, 0))
@@ -272,34 +307,33 @@ S = Vector((-0.47, -0.005, 0))
 turn = math.radians(7)
 box("stand", (0.37, 0.08, 0.021), (S.x, S.y, 0.0105), STAND, 0.003, (0, 0, turn))
 box("stand_lip", (0.37, 0.011, 0.012), (S.x + 0.0035, S.y - 0.031, 0.025), STAND, 0.002, (0, 0, turn))
-box("cover_paper", (0.348, 0.0032, 0.348), (S.x, S.y + 0.0195, 0.192), PAPER, 0.0006, (math.radians(-9), 0, turn))
-box("cover", (0.344, 0.0035, 0.344), (S.x, S.y + 0.0185, 0.192),
-    artwork("cover_art", (0.012, 0.02, 0.035), (0.2, 0.22, 0.21), (0.72, 0.6, 0.42), 1.7, 3.0),
-    0.0006, (math.radians(-9), 0, turn))
+sleeve = box("cover_paper", (0.348, 0.0032, 0.348), (S.x, S.y + 0.0185, 0.192), PAPER, 0.0006, (math.radians(-9), 0, turn))
+art_face("cover", sleeve, [(x * 0.172, -0.0019, z * 0.172) for x, z in ((-1, 1), (1, 1), (1, -1), (-1, -1))],
+         art_paper("cover_art", "mask0", 0))
 
-# Recent covers
-palette = [((0.32, 0.27, 0.2), (0.45, 0.38, 0.28), (0.6, 0.5, 0.36)),
-           ((0.01, 0.07, 0.08), (0.03, 0.17, 0.18), (0.2, 0.36, 0.34)),
-           ((0.2, 0.05, 0.02), (0.42, 0.16, 0.06), (0.62, 0.4, 0.2)),
-           ((0.01, 0.01, 0.012), (0.09, 0.08, 0.075), (0.5, 0.44, 0.38))]
-for i, ((a, b, c), deg, dx, dy) in enumerate(zip(palette, (9, -7, 4, -3), (-0.018, 0.022, -0.006, 0.006), (0.014, -0.008, 0.01, 0))):
-    box(f"recent{i}", (0.31, 0.31, 0.0036), (0.535 + dx, -0.085 + dy, 0.002 + i * 0.0041),
-        artwork(f"recent_art{i}", a, b, c, 1.6 + i * 0.3, 11 + i * 5), 0.0005, (0, 0, math.radians(deg)))
+# Recent covers, index 0 at the bottom
+for i, (deg, dx, dy) in enumerate(((14, -0.012, 0.0), (-14, 0.004, 0.006), (7, -0.02, 0.012), (-7, 0.016, -0.006), (-1, -0.002, 0.002))):
+    sleeve = box(f"sleeve{i}", (0.31, 0.31, 0.0036), (0.528 + dx, -0.085 + dy, 0.002 + i * 0.0041), PAPER, 0.0005,
+                 (0, 0, math.radians(deg)))
+    art_face(f"recent{i}", sleeve, [(x * 0.1535, y * 0.1535, 0.002) for x, y in ((-1, 1), (1, 1), (1, -1), (-1, -1))],
+             art_paper(f"recent_art{i}", f"mask{1 + i // 3}", i % 3))
 
 # Picture, with a strip of light hidden behind it
 F = Vector((0.25, WALL_Y - 0.035, 0.645))
 fw, fh, t = 0.47, 0.6, 0.02
-for size, at in (((fw, 0.026, t), (0, 0, fh / 2)), ((fw, 0.026, t), (0, 0, -fh / 2)),
-                 ((t, 0.026, fh + t), (-fw / 2, 0, 0)), ((t, 0.026, fh + t), (fw / 2, 0, 0))):
-    box("frame", size, F + Vector(at), WALNUT, 0.002)
-box("mount", (fw, 0.004, fh), F + Vector((0, 0.004, 0)), PAPER)
-box("picture", (fw - 0.13, 0.004, fh - 0.13), F + Vector((0, 0.001, 0)),
-    artwork("picture_art", (0.006, 0.008, 0.008), (0.05, 0.035, 0.022), (0.3, 0.1, 0.05), 3.4, 21))
+inner_w, inner_h = (fw - t) / 2, (fh - t) / 2
+for half, at, angle in ((inner_w, (0, 0, inner_h), 0), (inner_h, (inner_w, 0, 0), math.pi / 2),
+                        (inner_w, (0, 0, -inner_h), math.pi), (inner_h, (-inner_w, 0, 0), -math.pi / 2)):
+    rail("frame", half, t, 0.026, F + Vector(at), angle, WALNUT)
+mount = box("mount", (fw - t, 0.004, fh - t), F + Vector((0, 0.004, 0)), PAPER)
+pw, ph = (fw - 0.13) / 2, (fh - 0.13) / 2
+art_face("picture", mount, [(x * pw, -0.0025, z * ph) for x, z in ((-1, 1), (1, 1), (1, -1), (-1, -1))],
+         art_paper("picture_art", "mask0", 2))
 LED = glow("led", (1.0, 0.38, 0.1), 22)
 for size, at in (((fw - 0.05, 0.004, 0.006), (0, 0.022, -fh / 2 + 0.012)),
                  ((0.006, 0.004, fh - 0.05), (-fw / 2 + 0.012, 0.022, 0)),
                  ((0.006, 0.004, fh - 0.05), (fw / 2 - 0.012, 0.022, 0))):
-    box("led", size, F + Vector(at), LED)
+    box("led", size, F + Vector(at), LED).lightgroup = "strip"
 
 # Lamp: bell-shaped fluted shade over a frosted bulb
 L = Vector((0.6, 0.235, 0))
@@ -314,43 +348,50 @@ shade.scale = (1.14, 1.14, 1.08)
 solid = shade.modifiers.new("solid", "SOLIDIFY")
 solid.thickness = 0.0022
 lathe("bulb", [(0.001, 0.17), (0.017, 0.172), (0.0265, 0.182), (0.028, 0.2), (0.028, 0.232), (0.022, 0.247), (0.001, 0.253)], L,
-      glow("bulb", (1.0, 0.66, 0.36), 5))
+      glow("bulb", (1.0, 0.66, 0.36), 5)).lightgroup = "lamp"
 tube("cord", [L + Vector((0.05, 0.02, 0.004)), L + Vector((0.13, 0.05, 0.003)), L + Vector((0.3, 0.03, 0.003)), L + Vector((0.6, 0.1, 0.003))], 0.0024, BLACK)
 
 
 # -------------------------------------------------------------------- light
-def area(name, at, target, size, power, color):
+def area(name, group, at, target, size, power, color):
     data = bpy.data.lights.new(name, "AREA")
     data.size, data.energy, data.color = size, power, color
     ob = bpy.data.objects.new(name, data)
     ob.location = at
     ob.rotation_euler = (Vector(target) - Vector(at)).to_track_quat("-Z", "Y").to_euler()
+    ob.lightgroup = group
     scene.collection.objects.link(ob)
     return ob
 
 
-def point(name, at, power, color, radius):
+def point(name, group, at, power, color, radius):
     data = bpy.data.lights.new(name, "POINT")
     data.energy, data.color, data.shadow_soft_size = power, color, radius
     ob = bpy.data.objects.new(name, data)
     ob.location = at
+    ob.lightgroup = group
     scene.collection.objects.link(ob)
     return ob
 
 
-point("lamp_light", L + Vector((0, 0, 0.215)), 13, (1.0, 0.46, 0.18), 0.03).visible_camera = False
-point("left_lamp", (-1.12, 0.2, 0.36), 18, (1.0, 0.52, 0.3), 0.04)
-point("right_lamp", (1.22, 0.25, 0.42), 7, (1.0, 0.36, 0.09), 0.08)
-area("ceiling", (0.1, -0.8, 1.9), (0, 0.1, 0), 0.9, 3.3, (1.0, 0.64, 0.47))
-area("front", (-0.7, -1.5, 0.75), (0, 0, 0.05), 0.6, 1.0, (1.0, 0.66, 0.45))
+point("lamp_light", "lamp", L + Vector((0, 0, 0.215)), 13, (1.0, 0.46, 0.18), 0.03).visible_camera = False
+# Between lamp and wall, unseen itself: the soft amber pool behind the shade
+pool = point("pool", "lamp", L + Vector((0, 0.15, 0.25)), 1.1, (1.0, 0.4, 0.12), 0.05)
+pool.visible_camera = pool.visible_transmission = pool.visible_glossy = False
+point("left_lamp", "left", (-1.12, 0.2, 0.36), 18, (1.0, 0.52, 0.3), 0.04)
+point("right_lamp", "right", (1.22, 0.25, 0.42), 7, (1.0, 0.36, 0.09), 0.08)
+area("ceiling", "ceiling", (0.1, -0.8, 1.9), (0, 0.1, 0), 0.9, 3.3, (1.0, 0.64, 0.47))
+area("front", "ceiling", (-0.7, -1.5, 0.75), (0, 0, 0.05), 0.6, 1.0, (1.0, 0.66, 0.45))
 world = bpy.data.worlds.new("world")
 scene.world = world
+world.lightgroup = "ceiling"
 world.use_nodes = True
 world.node_tree.nodes["Background"].inputs["Color"].default_value = (0.02, 0.013, 0.011, 1)
 
 # ------------------------------------------------------------------- camera
 cam = bpy.data.cameras.new("camera")
-cam.lens, cam.shift_y = 38.5, -0.392
+# 40 mm wide at 16:9 is as tall as 36 mm at 16:10, the shape the room was composed in
+cam.sensor_width, cam.lens, cam.shift_y = 40, 38.5, -0.3528
 ob = bpy.data.objects.new("camera", cam)
 ob.location = (0.03, -1.55, 0.76)
 ob.rotation_euler = (math.radians(90), 0, 0)
@@ -364,10 +405,62 @@ scene.cycles.max_bounces = 10
 scene.cycles.transmission_bounces = 8
 scene.cycles.sample_clamp_indirect = 4
 scene.cycles.caustics_refractive = False
-scene.render.threads_mode, scene.render.threads = "FIXED", 9
-scene.render.resolution_x, scene.render.resolution_y = WIDTH, WIDTH * 10 // 16
+scene.render.threads_mode, scene.render.threads = "FIXED", THREADS
+scene.render.resolution_x, scene.render.resolution_y = HEIGHT * 16 // 9, HEIGHT
 scene.view_settings.view_transform = "AgX"
 scene.view_settings.look = "AgX - Medium High Contrast"
 scene.view_settings.exposure = 0.55
-scene.render.filepath = OUT
+scene.render.dither_intensity = 0
+scene.render.filepath = str(OUT / "full.png")
+
+# ------------------------------------------------------------------- passes
+view = scene.view_layers[0]
+view.cycles.denoising_store_passes = True
+for group in GROUPS:
+    view.lightgroups.add(name=group)
+for mask in MASKS:
+    view.aovs.add().name = mask
+
+# Cycles only cleans the combined picture, so every light group is cleaned here
+tree = bpy.data.node_groups.new("passes", "CompositorNodeTree")
+scene.compositing_node_group = tree
+passes = tree.nodes.new("CompositorNodeRLayers")
+files = tree.nodes.new("CompositorNodeOutputFile")
+files.directory, files.file_name = str(OUT), ""
+files.format.media_type = "IMAGE"
+files.format.file_format, files.format.color_depth = "OPEN_EXR", "32"
+
+
+def save(name, socket):
+    files.file_output_items.new("RGBA", name)
+    tree.links.new(socket, files.inputs[name])
+
+
+for group in GROUPS:
+    clean = tree.nodes.new("CompositorNodeDenoise")
+    tree.links.new(passes.outputs[f"Combined_{group}"], clean.inputs["Image"])
+    tree.links.new(passes.outputs["Denoising Albedo"], clean.inputs["Albedo"])
+    tree.links.new(passes.outputs["Denoising Normal"], clean.inputs["Normal"])
+    save(f"light_{group}", clean.outputs["Image"])
+for mask in MASKS:
+    save(mask, passes.outputs[mask])
+tree.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+tree.links.new(passes.outputs["Image"], tree.nodes.new("NodeGroupOutput").inputs["Image"])
+
+# ----------------------------------------------------------------- geometry
+view.update()
+
+
+def project(point_):
+    p = world_to_camera_view(scene, scene.camera, point_)
+    return [p.x, 1 - p.y]
+
+
+bulb = L + Vector((0, 0, 0.212))
+centre, top = project(bulb), project(bulb + Vector((0, 0, 0.028)))
+(OUT / "geometry.json").write_text(json.dumps({
+    "exposure": scene.view_settings.exposure,
+    "quads": {name: [project(face.matrix_world @ Vector(c)) for c in corners] for name, (face, corners) in QUADS.items()},
+    "bulb": {"centre": centre, "radius": centre[1] - top[1]},
+}))
 bpy.ops.render.render(write_still=True)
