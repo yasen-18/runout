@@ -1,7 +1,7 @@
 //! The room's files, written by `art/build.py`. Formats: docs/tasks/2-art.md.
 
 use std::fs::File;
-use std::os::windows::fs::FileExt;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use glam::DVec2;
@@ -10,6 +10,7 @@ use windows::core::h;
 
 use crate::Error;
 use crate::geometry::{Fit, Quad};
+use crate::image::Rows;
 use crate::motion::RECENT;
 use crate::resample::{Axis, resample};
 use crate::rgb9e5;
@@ -107,34 +108,46 @@ impl Room {
     ) -> Result<(), Error> {
         let path = self.folder.join("room.bin");
         let file = File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let mut header = [0; ROOM_HEADER as usize];
-        read_at(&file, &mut header, 0)?;
-        let [width, height, count] =
-            [8, 12, 16].map(|at| u32::from_le_bytes([0, 1, 2, 3].map(|i| header[at + i])));
-        if &header[..8] != b"RNOUT1\0\0" || (width, height) != self.size {
+        let mut left = file.metadata()?.len();
+        let mut file = BufReader::new(file);
+        let mut magic = [0; 8];
+        read_exact(&mut file, &mut magic)?;
+        let size = (read_u32(&mut file)?, read_u32(&mut file)?);
+        let count = read_u32(&mut file)?;
+        if &magic != b"RNOUT2\0\0" || size != self.size {
             return Err("room.bin does not match scene.json".into());
         }
-        if !(1..=LARGEST_SIDE).contains(&width) || !(1..=LARGEST_SIDE).contains(&height) {
-            return Err(format!("room.bin has an impossible size: {width}x{height}").into());
+        if !(1..=LARGEST_SIDE).contains(&size.0) || !(1..=LARGEST_SIDE).contains(&size.1) {
+            return Err(format!("room.bin has an impossible size: {}x{}", size.0, size.1).into());
         }
         if count as usize != self.lights.len() || !(1..=MOST_LAYERS).contains(&self.lights.len()) {
             return Err(format!("room.bin has {count} layers, not {}", self.lights.len()).into());
         }
 
         let (columns, rows) = self.axes(screen, 1.0);
-        let stride = width as usize * 4;
-        let mut bytes = vec![0; stride];
+        let width = size.0 as usize;
+        let mut bytes = vec![0; width * 4];
+        left -= ROOM_HEADER;
         for layer in 0..count {
-            let start = ROOM_HEADER + u64::from(layer) * u64::from(height) * stride as u64;
+            let length = u64::from(read_u32(&mut file)?);
+            left = left
+                .checked_sub(length + 4)
+                .ok_or("room.bin is too short")?;
+            let mut packed = vec![0; length as usize];
+            read_exact(&mut file, &mut packed)?;
+            let picture = Rows::open(&packed)?;
+            if (picture.width, picture.height) != size {
+                return Err(format!("layer {layer} in room.bin has another size").into());
+            }
             let mut failure = None;
             let mut output = Vec::with_capacity(screen.0 as usize * screen.1 as usize);
             resample::<3>(
                 &columns,
                 &rows,
-                width as usize,
+                width,
                 |y, row| {
-                    if let Err(error) = read_at(&file, &mut bytes, start + (y * stride) as u64) {
-                        failure = Some(error);
+                    if let Err(error) = picture.read(y as u32, &mut bytes) {
+                        failure.get_or_insert(error);
                     }
                     for (pixel, value) in row.iter_mut().zip(bytes.as_chunks().0) {
                         *pixel = rgb9e5::decode(u32::from_le_bytes(*value));
@@ -143,7 +156,7 @@ impl Room {
                 |_, row| output.extend(row.iter().map(|pixel| rgb9e5::encode(*pixel))),
             );
             if let Some(error) = failure {
-                return Err(error);
+                return Err(format!("layer {layer} in room.bin: {error}").into());
             }
             write(layer, &output);
         }
@@ -273,17 +286,15 @@ fn parse_tone(bytes: &[u8]) -> Result<Tone, Error> {
     })
 }
 
-fn read_at(file: &File, buffer: &mut [u8], mut offset: u64) -> Result<(), Error> {
-    let mut rest = buffer;
-    while !rest.is_empty() {
-        let count = file.seek_read(rest, offset)?;
-        if count == 0 {
-            return Err("room.bin is too short".into());
-        }
-        offset += count as u64;
-        rest = &mut rest[count..];
-    }
-    Ok(())
+fn read_exact(file: &mut impl Read, buffer: &mut [u8]) -> Result<(), Error> {
+    file.read_exact(buffer)
+        .map_err(|error| format!("room.bin: {error}").into())
+}
+
+fn read_u32(file: &mut impl Read) -> Result<u32, Error> {
+    let mut bytes = [0; 4];
+    read_exact(file, &mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
 }
 
 #[cfg(test)]

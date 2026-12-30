@@ -109,7 +109,7 @@ pub fn folder(name: &str) -> Folder {
         std::fs::write(folder.0.join(name), bytes).expect("test file");
     };
 
-    let mut room = b"RNOUT1\0\0".to_vec();
+    let mut room = b"RNOUT2\0\0".to_vec();
     for value in [SIZE.0, SIZE.1, LIGHTS.len() as u32] {
         room.extend(value.to_le_bytes());
     }
@@ -121,11 +121,19 @@ pub fn folder(name: &str) -> Folder {
         }
     }
     for layer in 0..LIGHTS.len() {
+        let mut pixels = Vec::new();
         for y in 0..SIZE.1 {
             for x in 0..SIZE.0 {
-                room.extend(rgb9e5::encode(light(layer, x, y)).to_le_bytes());
+                // The PNG's red, green, blue and alpha are the value's bytes in this order.
+                let [r, g, b, a] = rgb9e5::encode(light(layer, x, y)).to_le_bytes();
+                pixels.extend([b, g, r, a]);
             }
         }
+        let path = folder.0.join("layer.png");
+        save_png(&path, SIZE, &pixels).expect("layer");
+        let png = std::fs::read(&path).expect("layer");
+        room.extend((png.len() as u32).to_le_bytes());
+        room.extend(png);
     }
     write("room.bin", &room);
     write("tone.bin", &tone_file());
