@@ -46,7 +46,7 @@ def wood(name, dark, light, scale, rough, coat=0.0, stretch=(1, 14, 14)):
     big.inputs["Detail"].default_value = 8
     big.inputs["Distortion"].default_value = 0.6
     fine = n.new("ShaderNodeTexNoise")
-    fine.inputs["Scale"].default_value = 9.0
+    fine.inputs["Scale"].default_value = 5.0
     fine.inputs["Detail"].default_value = 4
     ramp = n.new("ShaderNodeValToRGB")
     ramp.color_ramp.elements[0].position = 0.3
@@ -72,7 +72,7 @@ def wood(name, dark, light, scale, rough, coat=0.0, stretch=(1, 14, 14)):
 
 
 def plaster():
-    m = material("plaster", (0.62, 0.5, 0.4), 0.92)
+    m = material("plaster", (0.62, 0.49, 0.42), 0.92)
     n, l, b = nodes(m)
     co = n.new("ShaderNodeTexCoord")
     noise = n.new("ShaderNodeTexNoise")
@@ -89,7 +89,7 @@ def plaster():
 
 def vinyl():
     """Fine rings with wider bands between songs."""
-    m = material("vinyl", (0.004, 0.004, 0.005), 0.27, Specular_IOR_Level=0.32, Coat_Weight=0.12, Coat_Roughness=0.2)
+    m = material("vinyl", (0.0025, 0.0025, 0.003), 0.27, Specular_IOR_Level=0.2, Coat_Weight=0.06, Coat_Roughness=0.2)
     n, l, b = nodes(m)
     co = n.new("ShaderNodeTexCoord")
     length = n.new("ShaderNodeVectorMath")
@@ -146,7 +146,7 @@ def glow(name, color, strength):
     return material(name, color, Emission_Color=(*color, 1), Emission_Strength=strength)
 
 
-DESK = wood("desk", (0.045, 0.009, 0.004), (0.2, 0.05, 0.02), 2.6, 0.33, coat=0.25, stretch=(1, 26, 26))
+DESK = wood("desk", (0.05, 0.012, 0.005), (0.16, 0.045, 0.019), 3.2, 0.36, coat=0.2, stretch=(1, 48, 48))
 WALNUT = wood("walnut", (0.05, 0.022, 0.01), (0.22, 0.1, 0.045), 5, 0.42)
 STAND = wood("stand", (0.08, 0.034, 0.014), (0.27, 0.12, 0.05), 6, 0.4)
 PLATE = material("plate", (0.56, 0.48, 0.4), 0.42)
@@ -210,7 +210,7 @@ def lathe(name, profile, at, mat, sides=192, flutes=0, depth=0.0):
     return ob
 
 
-def tube(name, points, radius, mat):
+def tube(name, points, radius, mat, handles="AUTO"):
     curve = bpy.data.curves.new(name, "CURVE")
     curve.dimensions = "3D"
     curve.bevel_depth, curve.bevel_resolution = radius, 8
@@ -218,7 +218,7 @@ def tube(name, points, radius, mat):
     s.bezier_points.add(len(points) - 1)
     for p, co in zip(s.bezier_points, points):
         p.co = co
-        p.handle_left_type = p.handle_right_type = "AUTO"
+        p.handle_left_type = p.handle_right_type = handles
     ob = bpy.data.objects.new(name, curve)
     curve.materials.append(mat)
     scene.collection.objects.link(ob)
@@ -254,8 +254,8 @@ A = TOP + 0.052
 box("yoke", (0.03, 0.018, 0.017), (P.x, P.y, A), BLACK, 0.003, (0, 0, math.radians(50)))
 head = Vector((0.036, -0.062, R_TOP + 0.012))
 back = Vector((P.x + 0.034, P.y + 0.047, A + 0.006))
-elbow = Vector((0.08, -0.028, R_TOP + 0.017))
-tube("arm", [back, Vector((P.x, P.y, A + 0.003)), elbow, head], 0.0034, BRASS)
+elbow = Vector((0.074, -0.04, R_TOP + 0.015))
+tube("arm", [back, Vector((P.x, P.y, A + 0.003)), elbow, head], 0.0034, BRASS, "VECTOR")
 axis = (back - Vector((P.x, P.y, A + 0.003))).normalized()
 weight = disc("weight", 0.0165, 0.026, back, BRONZE, 0.003)
 weight.rotation_mode = "QUATERNION"
@@ -268,11 +268,12 @@ disc("knob", 0.0125, 0.016, (0.168, -0.118, TOP + 0.003), BRASS, 0.0015)
 disc("lamp_dot", 0.0035, 0.003, (0.131, -0.128, TOP - 0.004), BLACK, 0.0008)
 
 # Current cover on its stand
-S = Vector((-0.455, -0.005, 0))
+S = Vector((-0.47, -0.005, 0))
 turn = math.radians(7)
-box("stand", (0.335, 0.075, 0.021), (S.x, S.y, 0.0105), STAND, 0.003, (0, 0, turn))
-box("stand_lip", (0.335, 0.011, 0.012), (S.x + 0.0035, S.y - 0.031, 0.025), STAND, 0.002, (0, 0, turn))
-box("cover", (0.31, 0.0035, 0.31), (S.x, S.y + 0.017, 0.174),
+box("stand", (0.37, 0.08, 0.021), (S.x, S.y, 0.0105), STAND, 0.003, (0, 0, turn))
+box("stand_lip", (0.37, 0.011, 0.012), (S.x + 0.0035, S.y - 0.031, 0.025), STAND, 0.002, (0, 0, turn))
+box("cover_paper", (0.348, 0.0032, 0.348), (S.x, S.y + 0.0195, 0.192), PAPER, 0.0006, (math.radians(-9), 0, turn))
+box("cover", (0.344, 0.0035, 0.344), (S.x, S.y + 0.0185, 0.192),
     artwork("cover_art", (0.012, 0.02, 0.035), (0.2, 0.22, 0.21), (0.72, 0.6, 0.42), 1.7, 3.0),
     0.0006, (math.radians(-9), 0, turn))
 
@@ -305,14 +306,15 @@ L = Vector((0.6, 0.235, 0))
 lathe("lamp_base", [(0, 0), (0.058, 0), (0.061, 0.005), (0.057, 0.013), (0.036, 0.024), (0.02, 0.042), (0.0145, 0.066),
                     (0.0175, 0.08), (0.028, 0.086), (0.028, 0.091), (0, 0.092)], L, BRONZE)
 disc("lamp_stem", 0.0125, 0.085, L + Vector((0, 0, 0.13)), BRASS, 0.001)
-GLASS = material("glass", (1.0, 0.95, 0.86), 0.12, Transmission_Weight=1.0, IOR=1.3)
+GLASS = material("glass", (1.0, 0.95, 0.86), 0.12, Transmission_Weight=1.0, IOR=1.13)
 outer = [(0.071, 0.09), (0.082, 0.1), (0.086, 0.14), (0.086, 0.2), (0.081, 0.24), (0.068, 0.272), (0.046, 0.294), (0.02, 0.304), (0.001, 0.306)]
 shade = lathe("shade", outer, L, GLASS, 360, flutes=30, depth=0.035)
 shade.visible_shadow = False
+shade.scale = (1.14, 1.14, 1.08)
 solid = shade.modifiers.new("solid", "SOLIDIFY")
 solid.thickness = 0.0022
 lathe("bulb", [(0.001, 0.17), (0.017, 0.172), (0.0265, 0.182), (0.028, 0.2), (0.028, 0.232), (0.022, 0.247), (0.001, 0.253)], L,
-      glow("bulb", (1.0, 0.6, 0.27), 9))
+      glow("bulb", (1.0, 0.66, 0.36), 5))
 tube("cord", [L + Vector((0.05, 0.02, 0.004)), L + Vector((0.13, 0.05, 0.003)), L + Vector((0.3, 0.03, 0.003)), L + Vector((0.6, 0.1, 0.003))], 0.0024, BLACK)
 
 
@@ -336,10 +338,11 @@ def point(name, at, power, color, radius):
     return ob
 
 
-point("lamp_light", L + Vector((0, 0, 0.215)), 13, (1.0, 0.47, 0.17), 0.03).visible_camera = False
-point("left_lamp", (-1.12, 0.2, 0.36), 17, (1.0, 0.47, 0.19), 0.06)
-area("ceiling", (0.1, -0.8, 1.9), (0, 0.1, 0), 0.9, 5.0, (1.0, 0.68, 0.45))
-area("front", (-0.7, -1.5, 0.75), (0, 0, 0.05), 0.6, 1.5, (1.0, 0.68, 0.45))
+point("lamp_light", L + Vector((0, 0, 0.215)), 13, (1.0, 0.46, 0.18), 0.03).visible_camera = False
+point("left_lamp", (-1.12, 0.2, 0.36), 18, (1.0, 0.52, 0.3), 0.04)
+point("right_lamp", (1.22, 0.25, 0.42), 7, (1.0, 0.36, 0.09), 0.08)
+area("ceiling", (0.1, -0.8, 1.9), (0, 0.1, 0), 0.9, 3.3, (1.0, 0.64, 0.47))
+area("front", (-0.7, -1.5, 0.75), (0, 0, 0.05), 0.6, 1.0, (1.0, 0.66, 0.45))
 world = bpy.data.worlds.new("world")
 scene.world = world
 world.use_nodes = True
