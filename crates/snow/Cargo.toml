@@ -1,0 +1,13 @@
+[package]
+name = "runout-snow"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+windows.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+raw-window-handle.workspace = true
+bytemuck.workspace = true
+glam.workspace = true

@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+wgpu = { version = "31", default-features = false, features = ["dx12", "wgsl", "std"] }
+pollster = "1"
+raw-window-handle = "0.6"
+bytemuck = { version = "1.25", features = ["derive"] }
+glam = { version = "0.34", features = ["bytemuck"] }
+
+[workspace.dependencies.windows]
+version = "0.62"
+features = [
+  "Foundation", "Foundation_Collections", "Media", "Media_Control", "Storage_Streams",
+  "Win32_Foundation", "Win32_Graphics_Direct2D", "Win32_Graphics_DirectComposition",
+  "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_Graphics_Gdi",
+  "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader",
+  "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation",
+  "Win32_System_Threading", "Win32_System_WinRT", "Win32_UI_Accessibility",
+  "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
