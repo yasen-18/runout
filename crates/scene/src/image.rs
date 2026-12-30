@@ -129,7 +129,7 @@ pub fn decode(file: &[u8], longest: u32) -> Result<Picture, Error> {
             scaler.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
         }
     }
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
         let paper = 255 - pixel[3];
         for value in pixel {

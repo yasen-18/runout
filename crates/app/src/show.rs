@@ -1,0 +1,617 @@
+//! Turns player readings into what the room shows. No threads, windows or network here.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use runout_players::spin::Spin;
+use runout_players::{Art, PlayState, Reading, SourceId, Track};
+use runout_scene::{Picture, State};
+
+use crate::art::Failure;
+
+const MOST_RECENT: usize = 5;
+
+/// How long a new track may go without its best cover before the next best is used. Spotifast's
+/// media session usually has the picture within a moment, which saves a download.
+const PATIENCE: Duration = Duration::from_millis(1500);
+
+const FIRST_RETRY: Duration = Duration::from_secs(2);
+const LONGEST_RETRY: Duration = Duration::from_secs(300);
+
+/// A picture that has been on the stand.
+#[derive(Clone)]
+struct Cover {
+    art: Art,
+    album: String,
+    artists: String,
+    picture: Arc<Picture>,
+}
+
+/// The cover chosen for the current track.
+struct Chosen {
+    art: Art,
+    progress: Progress,
+    failures: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    /// To be loaded at this time.
+    Due(Instant),
+    Loading,
+    Shown,
+    /// Not worth trying again.
+    Failed,
+}
+
+pub struct Show {
+    spin: Spin,
+    track: Option<Track>,
+    track_since: Instant,
+    /// The best cover on offer for the track, and whether to use it without waiting for better.
+    offer: (Art, bool),
+    chosen: Option<Chosen>,
+    on_stand: Option<Cover>,
+    recent: Vec<Cover>,
+    animations: bool,
+    energy_saver: bool,
+}
+
+impl Show {
+    pub fn new(now: Instant, animations: bool) -> Self {
+        Self {
+            spin: Spin::default(),
+            track: None,
+            track_since: now,
+            offer: (Art::None, false),
+            chosen: None,
+            on_stand: None,
+            recent: Vec::new(),
+            animations,
+            energy_saver: false,
+        }
+    }
+
+    pub fn set_animations(&mut self, on: bool) {
+        self.animations = on;
+    }
+
+    pub fn set_energy_saver(&mut self, on: bool) {
+        self.energy_saver = on;
+    }
+
+    /// `all` are the readings of every player, for covers that one has and another lacks.
+    pub fn read(&mut self, current: Option<&Reading>, all: &[Reading], now: Instant) {
+        let state = current.map_or(PlayState::Stopped, |reading| reading.snapshot.state);
+        self.spin.update(state, now);
+        // Without a track the last record stays where it is.
+        let Some(reading) = current else { return };
+        let Some(track) = &reading.snapshot.track else {
+            return;
+        };
+        let is_new = !self.track.as_ref().is_some_and(|old| old.is_same(track));
+        if is_new {
+            self.track_since = now;
+            self.chosen = None;
+        }
+        self.track = Some(track.clone());
+        self.offer = offer(reading, track, all);
+        self.choose(now);
+    }
+
+    /// The cover to load now, if any. Answer with `loaded`.
+    pub fn next_load(&mut self, now: Instant) -> Option<Art> {
+        self.choose(now);
+        let chosen = self.chosen.as_mut()?;
+        match chosen.progress {
+            Progress::Due(at) if at <= now => {
+                chosen.progress = Progress::Loading;
+                Some(chosen.art.clone())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn loaded(&mut self, art: &Art, result: Result<Arc<Picture>, Failure>, now: Instant) {
+        let Some(chosen) = &mut self.chosen else {
+            return;
+        };
+        if chosen.art != *art || chosen.progress != Progress::Loading {
+            // For a track that is over.
+            return;
+        }
+        let picture = match result {
+            Ok(picture) => {
+                chosen.progress = Progress::Shown;
+                Some(picture)
+            }
+            Err(Failure::Permanent(_)) => {
+                chosen.progress = Progress::Failed;
+                None
+            }
+            Err(Failure::Temporary(_)) => {
+                chosen.progress = Progress::Due(now + retry_delay(chosen.failures));
+                chosen.failures += 1;
+                None
+            }
+        };
+        let cover = picture.map(|picture| self.cover(art.clone(), picture));
+        // Without a picture the last track's cover would be wrong, so plain paper takes its place.
+        self.put_on_stand(cover);
+    }
+
+    /// When to call `next_load` and `state` again if nothing happens before.
+    pub fn next_change(&self, now: Instant) -> Option<Instant> {
+        let cover = match &self.chosen {
+            Some(chosen) => match chosen.progress {
+                Progress::Due(at) => Some(at),
+                _ => None,
+            },
+            None => self.track.as_ref().map(|_| self.track_since + PATIENCE),
+        };
+        self.spin.next_change(now).into_iter().chain(cover).min()
+    }
+
+    pub fn state(&self, now: Instant) -> State {
+        let track = self.track.clone().unwrap_or_default();
+        State {
+            spinning: self.spin.is_spinning(now),
+            cover: self.on_stand.as_ref().map(|cover| cover.picture.clone()),
+            recent: self.recent.iter().map(|c| c.picture.clone()).collect(),
+            title: track.title,
+            artist: track.artists,
+            animate: self.animations,
+            drift_light: !self.energy_saver,
+        }
+    }
+
+    fn choose(&mut self, now: Instant) {
+        if self.track.is_none() {
+            return;
+        }
+        let (art, at_once) = &self.offer;
+        match &self.chosen {
+            Some(chosen) if chosen.art == *art => return,
+            // The same cover from elsewhere is not worth a fade. Another one from the same place
+            // is: media sessions can announce a track before its picture.
+            Some(chosen)
+                if chosen.progress == Progress::Shown && !is_same_kind(&chosen.art, art) =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        if !at_once && now < self.track_since + PATIENCE {
+            return;
+        }
+        let art = art.clone();
+        let known = self.find_known(&art);
+        let progress = if known.is_some() {
+            Progress::Shown
+        } else if art == Art::None {
+            Progress::Failed
+        } else {
+            Progress::Due(now)
+        };
+        if progress != Progress::Due(now) {
+            self.put_on_stand(known);
+        }
+        self.chosen = Some(Chosen {
+            art,
+            progress,
+            failures: 0,
+        });
+    }
+
+    fn cover(&self, art: Art, picture: Arc<Picture>) -> Cover {
+        let track = self.track.clone().unwrap_or_default();
+        Cover {
+            art,
+            album: track.album,
+            artists: track.artists,
+            picture,
+        }
+    }
+
+    /// A picture that was loaded before and is still in memory.
+    fn find_known(&self, art: &Art) -> Option<Cover> {
+        if *art == Art::None {
+            return None;
+        }
+        let track = self.track.as_ref()?;
+        self.on_stand
+            .iter()
+            .chain(&self.recent)
+            .find(|cover| cover.shows(art, &track.album, &track.artists))
+            .cloned()
+    }
+
+    /// Moves the old cover to the stack, which holds every cover once and never the current one.
+    fn put_on_stand(&mut self, new: Option<Cover>) {
+        if let Some(new) = &new {
+            self.recent.retain(|cover| !cover.is_same(new));
+        }
+        let old = std::mem::replace(&mut self.on_stand, new);
+        let Some(old) = old else { return };
+        if self.on_stand.as_ref().is_some_and(|new| new.is_same(&old)) {
+            return;
+        }
+        self.recent.retain(|cover| !cover.is_same(&old));
+        self.recent.insert(0, old);
+        self.recent.truncate(MOST_RECENT);
+    }
+}
+
+impl Cover {
+    fn is_same(&self, other: &Cover) -> bool {
+        Arc::ptr_eq(&self.picture, &other.picture)
+            || self.shows(&other.art, &other.album, &other.artists)
+    }
+
+    /// The web and a media session deliver one cover as different files, so between those the
+    /// album has to do. Within one of them the file decides, as an album can have several covers.
+    fn shows(&self, art: &Art, album: &str, artists: &str) -> bool {
+        if is_same_kind(&self.art, art) {
+            self.art == *art
+        } else {
+            !album.is_empty() && self.album == album && self.artists == artists
+        }
+    }
+}
+
+fn is_same_kind(a: &Art, b: &Art) -> bool {
+    std::mem::discriminant(a) == std::mem::discriminant(b)
+}
+
+/// The best cover for the reading's track, and whether nothing better can be expected.
+fn offer(reading: &Reading, track: &Track, all: &[Reading]) -> (Art, bool) {
+    let own = &reading.snapshot.art;
+    if reading.source != SourceId::Spotifast {
+        return (own.clone(), *own != Art::None);
+    }
+    // Spotifast's command gives an address; its media session has the picture itself.
+    let session = all
+        .iter()
+        .find(|other| other.source.is_spotifast_session())
+        .map(|other| &other.snapshot);
+    if let Some(session) = session
+        && matches!(session.art, Art::Embedded(_))
+        && session.track.as_ref().is_some_and(|its| its.is_same(track))
+    {
+        return (session.art.clone(), true);
+    }
+    let at_once = match own {
+        Art::None => false,
+        Art::Web(_) => session.is_none(),
+        Art::LocalFile(_) | Art::Embedded(_) => true,
+    };
+    (own.clone(), at_once)
+}
+
+fn retry_delay(failures: u32) -> Duration {
+    FIRST_RETRY
+        .saturating_mul(2u32.saturating_pow(failures))
+        .min(LONGEST_RETRY)
+}
+
+/// Whether both states look the same, so that there is no reason to draw.
+pub fn looks_same(a: &State, b: &State) -> bool {
+    let same = |a: &Arc<Picture>, b: &Arc<Picture>| Arc::ptr_eq(a, b);
+    let same_cover = match (&a.cover, &b.cover) {
+        (Some(a), Some(b)) => same(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    same_cover
+        && a.recent.len() == b.recent.len()
+        && a.recent.iter().zip(&b.recent).all(|(a, b)| same(a, b))
+        && (a.spinning, a.animate, a.drift_light) == (b.spinning, b.animate, b.drift_light)
+        && (&a.title, &a.artist) == (&b.title, &b.artist)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use PlayState::{Paused, Playing};
+    use runout_players::Snapshot;
+
+    fn web(name: &str) -> Art {
+        Art::Web(format!("https://example.invalid/{name}"))
+    }
+
+    fn embedded(name: &str) -> Art {
+        Art::Embedded(name.as_bytes().into())
+    }
+
+    fn reading(source: SourceId, state: PlayState, title: &str, art: Art) -> Reading {
+        Reading {
+            source,
+            snapshot: Snapshot {
+                state,
+                track: Some(Track {
+                    title: title.into(),
+                    artists: "The Invented".into(),
+                    album: format!("Album of {title}"),
+                    duration: Duration::from_secs(200),
+                }),
+                art,
+                ..Snapshot::stopped(Instant::now())
+            },
+        }
+    }
+
+    fn cli(title: &str, art: Art) -> Reading {
+        reading(SourceId::Spotifast, Playing, title, art)
+    }
+
+    fn session(title: &str, art: Art) -> Reading {
+        let id = SourceId::MediaSession("spotifast.exe".into());
+        reading(id, Playing, title, art)
+    }
+
+    fn picture() -> Arc<Picture> {
+        Arc::new(Picture::new(1, 1, vec![0; 4]).expect("one pixel"))
+    }
+
+    /// A show and its clock, with the first of the readings as the current one.
+    struct Stage {
+        show: Show,
+        now: Instant,
+    }
+
+    impl Stage {
+        fn new() -> Self {
+            let now = Instant::now();
+            Self {
+                show: Show::new(now, true),
+                now,
+            }
+        }
+
+        fn read(&mut self, all: &[Reading]) {
+            self.show.read(all.first(), all, self.now);
+        }
+
+        fn wait(&mut self, time: Duration) {
+            self.now += time;
+        }
+
+        fn next_load(&mut self) -> Option<Art> {
+            self.show.next_load(self.now)
+        }
+
+        fn state(&self) -> State {
+            self.show.state(self.now)
+        }
+
+        fn load(&mut self, art: &Art) -> Arc<Picture> {
+            assert_eq!(self.next_load().as_ref(), Some(art));
+            let picture = picture();
+            self.show.loaded(art, Ok(picture.clone()), self.now);
+            picture
+        }
+
+        fn fail(&mut self, failure: Failure) {
+            let art = self.next_load().expect("something to load");
+            self.show.loaded(&art, Err(failure), self.now);
+        }
+
+        /// Plays a track whose cover is `art`, and returns the picture.
+        fn play(&mut self, title: &str, art: Art) -> Arc<Picture> {
+            self.read(&[cli(title, art.clone())]);
+            self.load(&art)
+        }
+
+        fn shows(&self, cover: Option<&Arc<Picture>>, recent: &[&Arc<Picture>]) -> bool {
+            let state = self.state();
+            let wanted = State {
+                cover: cover.cloned(),
+                recent: recent.iter().map(|cover| (*cover).clone()).collect(),
+                ..state.clone()
+            };
+            looks_same(&state, &wanted)
+        }
+    }
+
+    #[test]
+    fn the_sessions_own_picture_saves_the_download() {
+        let mut stage = Stage::new();
+        stage.read(&[cli("A", web("a")), session("A", embedded("a"))]);
+        assert_eq!(stage.next_load(), Some(embedded("a")));
+    }
+
+    #[test]
+    fn a_session_that_lags_behind_gets_a_moment() {
+        let mut stage = Stage::new();
+        stage.read(&[cli("B", web("b")), session("A", embedded("a"))]);
+        assert_eq!(stage.next_load(), None);
+        let due = stage.show.next_change(stage.now);
+        assert_eq!(due, Some(stage.now + PATIENCE));
+        stage.wait(PATIENCE / 2);
+        stage.read(&[cli("B", web("b")), session("B", embedded("b"))]);
+        assert_eq!(stage.next_load(), Some(embedded("b")));
+    }
+
+    #[test]
+    fn a_session_without_the_picture_leads_to_the_web() {
+        let mut stage = Stage::new();
+        stage.read(&[cli("A", web("a")), session("A", Art::None)]);
+        assert_eq!(stage.next_load(), None);
+        stage.wait(PATIENCE);
+        assert_eq!(stage.next_load(), Some(web("a")));
+        assert_eq!(stage.next_load(), None);
+        assert_eq!(stage.show.next_change(stage.now), None);
+    }
+
+    #[test]
+    fn no_session_or_a_local_file_needs_no_wait() {
+        let mut stage = Stage::new();
+        stage.read(&[cli("A", web("a"))]);
+        assert_eq!(stage.next_load(), Some(web("a")));
+        let file = Art::LocalFile("C:\\b.jpg".into());
+        stage.read(&[cli("B", file.clone()), session("B", Art::None)]);
+        assert_eq!(stage.next_load(), Some(file));
+    }
+
+    #[test]
+    fn the_old_cover_stays_until_the_new_one_is_there() {
+        let mut stage = Stage::new();
+        let a = stage.play("A", web("a"));
+        stage.read(&[cli("B", web("b"))]);
+        assert!(stage.shows(Some(&a), &[]));
+        assert_eq!(stage.state().title, "B");
+        let b = stage.load(&web("b"));
+        assert!(stage.shows(Some(&b), &[&a]));
+    }
+
+    #[test]
+    fn a_picture_that_comes_too_late_is_dropped() {
+        let mut stage = Stage::new();
+        stage.read(&[cli("A", web("a"))]);
+        assert_eq!(stage.next_load(), Some(web("a")));
+        let b = stage.play("B", web("b"));
+        stage.show.loaded(&web("a"), Ok(picture()), stage.now);
+        assert!(stage.shows(Some(&b), &[]));
+    }
+
+    #[test]
+    fn five_different_covers_are_remembered() {
+        let mut stage = Stage::new();
+        let covers: Vec<_> = ["a", "b", "c", "d", "e", "f", "g"]
+            .map(|name| stage.play(name, web(name)))
+            .into();
+        let [_, b, c, d, e, f, g] = &covers[..] else {
+            panic!("seven covers")
+        };
+        assert!(stage.shows(Some(g), &[f, e, d, c, b]));
+        // An old one comes back from memory and leaves the stack.
+        stage.read(&[cli("d", web("d"))]);
+        assert_eq!(stage.next_load(), None);
+        assert!(stage.shows(Some(d), &[g, f, e, c, b]));
+    }
+
+    #[test]
+    fn tracks_of_one_album_share_one_cover() {
+        let mut stage = Stage::new();
+        let a = stage.play("A", web("same"));
+        stage.read(&[cli("B", web("same"))]);
+        assert_eq!(stage.next_load(), None);
+        assert!(stage.shows(Some(&a), &[]));
+    }
+
+    #[test]
+    fn the_same_cover_from_elsewhere_changes_nothing() {
+        let mut stage = Stage::new();
+        let a = stage.play("A", web("a"));
+        stage.read(&[cli("A", web("a")), session("A", embedded("a"))]);
+        assert_eq!(stage.next_load(), None);
+        // Nor does it count as a second one when the track is played again.
+        let b = stage.play("B", web("b"));
+        stage.read(&[cli("A", web("a")), session("A", embedded("a"))]);
+        assert_eq!(stage.next_load(), None);
+        assert!(stage.shows(Some(&a), &[&b]));
+        // Closing the media session does not start a download.
+        stage.read(&[cli("A", web("a"))]);
+        assert_eq!(stage.next_load(), None);
+    }
+
+    #[test]
+    fn a_picture_announced_after_its_title_replaces_the_stale_one() {
+        let mut stage = Stage::new();
+        stage.read(&[cli("A", web("a")), session("A", embedded("a"))]);
+        let a = stage.load(&embedded("a"));
+        stage.read(&[cli("B", web("b")), session("B", embedded("a"))]);
+        assert_eq!(stage.next_load(), None);
+        assert!(stage.shows(Some(&a), &[]));
+        stage.read(&[cli("B", web("b")), session("B", embedded("b"))]);
+        let b = stage.load(&embedded("b"));
+        assert!(stage.shows(Some(&b), &[&a]));
+    }
+
+    #[test]
+    fn failed_downloads_show_paper_and_are_tried_again_ever_later() {
+        let mut stage = Stage::new();
+        let a = stage.play("A", web("a"));
+        stage.read(&[cli("B", web("b"))]);
+        for seconds in [2, 4, 8, 16, 32, 64, 128, 256, 300, 300] {
+            stage.fail(Failure::Temporary("offline".into()));
+            assert!(stage.shows(None, &[&a]));
+            let due = stage.now + Duration::from_secs(seconds);
+            assert_eq!(stage.show.next_change(stage.now), Some(due));
+            assert_eq!(stage.next_load(), None);
+            stage.now = due;
+        }
+        let b = stage.load(&web("b"));
+        assert!(stage.shows(Some(&b), &[&a]));
+    }
+
+    #[test]
+    fn a_hopeless_cover_is_not_tried_again_but_a_better_one_is_used() {
+        let mut stage = Stage::new();
+        stage.read(&[cli("A", web("a"))]);
+        stage.fail(Failure::Permanent("not found".into()));
+        assert_eq!(stage.show.next_change(stage.now), None);
+        stage.wait(Duration::from_secs(1000));
+        stage.read(&[cli("A", web("a"))]);
+        assert_eq!(stage.next_load(), None);
+        stage.read(&[cli("A", web("a")), session("A", embedded("a"))]);
+        stage.load(&embedded("a"));
+    }
+
+    #[test]
+    fn a_track_without_any_cover_gets_paper() {
+        let mut stage = Stage::new();
+        let a = stage.play("A", web("a"));
+        stage.read(&[cli("B", Art::None)]);
+        assert!(stage.shows(Some(&a), &[]));
+        stage.wait(PATIENCE);
+        assert_eq!(stage.next_load(), None);
+        assert!(stage.shows(None, &[&a]));
+        assert_eq!(stage.show.next_change(stage.now), None);
+    }
+
+    #[test]
+    fn paused_stopped_or_closed_the_record_stays_and_stops() {
+        for rest in [
+            vec![reading(SourceId::Spotifast, Paused, "A", web("a"))],
+            vec![Reading {
+                source: SourceId::Spotifast,
+                snapshot: Snapshot::stopped(Instant::now()),
+            }],
+            vec![],
+        ] {
+            let mut stage = Stage::new();
+            let a = stage.play("A", web("a"));
+            assert!(stage.state().spinning);
+            stage.read(&rest);
+            let stop = stage.show.next_change(stage.now).expect("a wait");
+            assert!(stage.state().spinning);
+            stage.now = stop;
+            assert!(!stage.state().spinning);
+            assert!(stage.shows(Some(&a), &[]));
+            assert_eq!(stage.state().title, "A");
+            assert_eq!(stage.show.next_change(stage.now), None);
+        }
+    }
+
+    #[test]
+    fn windows_settings_reach_the_room() {
+        let mut stage = Stage::new();
+        assert!(stage.state().animate && stage.state().drift_light);
+        stage.show.set_animations(false);
+        stage.show.set_energy_saver(true);
+        assert!(!stage.state().animate && !stage.state().drift_light);
+    }
+
+    #[test]
+    fn playing_on_does_not_change_the_look() {
+        let mut stage = Stage::new();
+        stage.play("A", web("a"));
+        let before = stage.state();
+        stage.wait(Duration::from_secs(5));
+        stage.read(&[cli("A", web("a"))]);
+        assert!(looks_same(&before, &stage.state()));
+        stage.show.set_energy_saver(true);
+        assert!(!looks_same(&before, &stage.state()));
+    }
+}

@@ -8,4 +8,7 @@ publish.workspace = true
 runout-desktop = { path = "../desktop" }
 runout-players = { path = "../players" }
 runout-scene = { path = "../scene" }
-windows.workspace = true
+# Extra features: web requests, Ctrl+C, and creating named events.
+windows = { workspace = true, features = [
+  "Win32_Networking_WinHttp", "Win32_Security", "Win32_System_Console", "Win32_System_SystemServices",
+] }
