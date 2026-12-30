@@ -13,7 +13,7 @@ use super::gpu::{
 };
 use crate::Error;
 use crate::geometry::{Area, Fit, Quad, longest_edge, quad_to_square};
-use crate::layout::{text_colour, text_place};
+use crate::layout::{Placed, place_text};
 use crate::loader::Piece;
 use crate::motion::{Art, Changes, Drift, Fade, Motion, RECENT, Words};
 use crate::room::{MOST_LAYERS, Room};
@@ -183,11 +183,12 @@ impl LiveRoom {
             entries: &[view_entry(0, &finished)],
         });
 
-        let style = if look.background {
-            Style::for_screen(size)
-        } else {
-            Style::over_wallpaper(size)
-        };
+        let Placed {
+            left: text_x,
+            top: text_y,
+            style,
+            colour: ink,
+        } = place_text(fit, room, &look, size);
         let words_format = if style.margin == 0 {
             wgpu::TextureFormat::R8Unorm
         } else {
@@ -227,7 +228,6 @@ impl LiveRoom {
                 *plane = uniform_matrix(&matrix);
             }
         }
-        let (text_x, text_y) = text_place(fit, room, &style, size);
         let uniforms = Uniforms {
             // Without a bulb its weight stays 0.
             bulb: room.bulb.as_ref().map_or([0.0, 0.0, 1.0, 0.0], |bulb| {
@@ -250,7 +250,7 @@ impl LiveRoom {
                 let cut_out = if look.background { 0.0 } else { 1.0 };
                 [red, green, blue, cut_out]
             },
-            ink: text_colour(&look),
+            ink,
             ..Default::default()
         };
         let largest_cover = recent

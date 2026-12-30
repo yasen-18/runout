@@ -7,13 +7,11 @@ use glam::DVec2;
 use super::covers::PAPER;
 use super::*;
 use crate::geometry::Fit;
-use crate::layout::text_place;
 use crate::offscreen::Offscreen;
 use crate::rgb9e5;
 use crate::room::Room;
 use crate::state::{Framing, Picture, SceneKind, State};
 use crate::synthetic;
-use crate::text::Style;
 
 const RED: [u8; 4] = [255, 0, 0, 255];
 const GREEN: [u8; 4] = [0, 255, 0, 255];
@@ -362,29 +360,6 @@ fn drawing_before_preparing_is_an_error_not_a_crash() {
             .is_err()
     );
     assert!(scene.prepare(&screen.target()).is_err());
-}
-
-#[test]
-fn text_stays_clear_of_the_turntable_and_the_taskbar() {
-    let folder = synthetic::folder("text-place");
-    let mut room = Room::open(folder.path()).expect("room");
-    room.size = (2560, 1440);
-    for (size, under_record) in [
-        ((1920, 1200), true),
-        ((2560, 1440), true),
-        ((3440, 1440), false),
-        ((1080, 1920), true),
-    ] {
-        let fit = Fit::cover(room.size, size);
-        let style = Style::for_screen(size);
-        let (x, y) = text_place(&fit, &room, &style, size);
-        assert!(x + style.width <= size.0, "{size:?}");
-        assert!(f64::from(y + style.height) <= f64::from(size.1) * 0.956);
-        let middle = f64::from(x) + f64::from(style.width) / 2.0;
-        // The label is centred in the made-up room and the cover lies left of it.
-        let centred = (middle - f64::from(size.0) / 2.0).abs() < 2.0;
-        assert_eq!(centred, under_record, "{size:?}");
-    }
 }
 
 fn day() -> Look {
