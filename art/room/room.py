@@ -46,15 +46,16 @@ def evening_palette():
         wall=plaster((0.62, 0.49, 0.42)),
         base=walnut,
         stand=wood("stand", (0.08, 0.034, 0.014), (0.27, 0.12, 0.05), 6, 0.4),
-        frame=walnut)
+        frame=walnut,
+        cartridge_color=(0.35, 0.05, 0.02))
 
 
 def day_palette():
     return things.Palette(
         desk=wood("desk", (0.31, 0.14, 0.042), (0.6, 0.325, 0.115), 3.2, 0.4, coat=0.15, stretch=(1, 40, 40), pore=0.72),
         wall=plaster((0.84, 0.745, 0.57)),
-        base=wood("walnut", (0.07, 0.03, 0.013), (0.27, 0.125, 0.055), 5, 0.42),
-        stand=wood("stand", (0.17, 0.075, 0.028), (0.42, 0.21, 0.085), 6, 0.42),
+        base=wood("walnut", (0.1, 0.045, 0.02), (0.24, 0.115, 0.052), 3.4, 0.42, stretch=(1, 34, 34), pore=0.6),
+        stand=wood("stand", (0.19, 0.085, 0.032), (0.38, 0.19, 0.078), 3.8, 0.42, stretch=(1, 34, 34), pore=0.6),
         frame=material("gilt", (0.83, 0.58, 0.25), 0.3, 1.0),
         texture=True)
 
@@ -123,7 +124,7 @@ def build_turntable():
     palette = things.Palette(
         desk=wood("desk", (0.12, 0.045, 0.016), (0.3, 0.125, 0.045), 3.0, 0.42, coat=0.12, stretch=(1, 34, 34), pore=0.65),
         wall=None,
-        base=wood("walnut", (0.045, 0.018, 0.008), (0.2, 0.085, 0.036), 5, 0.36, coat=0.3),
+        base=wood("walnut", (0.055, 0.022, 0.01), (0.19, 0.08, 0.034), 3.4, 0.36, coat=0.3, stretch=(1, 34, 34), pore=0.6),
         stand=None, frame=None)
     desk = things.turntable(palette, brushed("brushed", (0.72, 0.69, 0.64), 0.34))
     kept = [ob for ob in bpy.data.objects if ob is not desk]

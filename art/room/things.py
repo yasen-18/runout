@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import bpy
 from mathutils import Vector
 
-from materials import art_paper, brushed, glow, material, paper_texture, vinyl
+from materials import art_paper, glow, material, paper_texture, vinyl
 from shapes import QUADS, art_face, box, disc, lathe, rail, tube
 
 WALL_Y = 0.5
@@ -21,6 +21,7 @@ class Palette:
     stand: bpy.types.Material
     frame: bpy.types.Material
     texture: bool = False  # visible paper texture on sleeves
+    cartridge_color: tuple = (0.42, 0.33, 0.22)
 
     def __post_init__(self):
         self.plate = material("plate", (0.56, 0.48, 0.4), 0.42)
@@ -28,6 +29,7 @@ class Palette:
         self.brass = material("brass", (0.72, 0.45, 0.2), 0.26, 1.0)
         self.bronze = material("bronze", (0.16, 0.085, 0.04), 0.34, 1.0)
         self.black = material("black", (0.012, 0.012, 0.012), 0.38)
+        self.cartridge = material("cartridge", self.cartridge_color, 0.4)
         self.paper = material("paper", (0.55, 0.47, 0.38), 0.8)
         if self.texture:
             self.paper.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.78, 0.71, 0.6, 1)
@@ -74,7 +76,7 @@ def deck(p, near=False):
     yaw = math.atan2(head.y - elbow.y, head.x - elbow.x)
     box("shell", (0.031, 0.0165, 0.0055), head + Vector((-0.008, -0.006, 0)), p.black, 0.0015, (0, 0, yaw))
     box("cartridge", (0.017, 0.0135, 0.0085), head + Vector((-0.01, -0.0075, -0.006)),
-        material("cartridge", (0.35, 0.05, 0.02), 0.4), 0.001, (0, 0, yaw))
+        p.cartridge, 0.001, (0, 0, yaw))
     disc("knob", 0.0125, 0.016, (0.168, -0.118, TOP + 0.003), p.brass, 0.0015)
     disc("lamp_dot", 0.0035, 0.003, (0.131, -0.128, TOP - 0.004), p.black, 0.0008)
     if near:
@@ -268,7 +270,7 @@ def turntable(p, plate):
         ob = disc(name, radius, length, joint - along * back, mat, 0.0012)
         ob.rotation_mode, ob.rotation_quaternion = "QUATERNION", turn
     box("shell", (0.034, 0.018, 0.004), head + flat * 0.006, p.black, 0.0014, (0, 0, yaw))
-    box("cartridge", (0.02, 0.014, 0.009), head + flat * 0.009 - Vector((0, 0, 0.006)), material("cartridge", (0.35, 0.05, 0.02), 0.4), 0.001, (0, 0, yaw))
+    box("cartridge", (0.02, 0.014, 0.009), head + flat * 0.009 - Vector((0, 0, 0.006)), p.cartridge, 0.001, (0, 0, yaw))
     tube("lift", [head + side * 0.008 + flat * 0.012 + Vector((0, 0, 0.001)), head + side * 0.02 + flat * 0.014 + Vector((0, 0, 0.004))], 0.0012, p.alu)
     for step in (-0.0045, 0.0045):
         disc("screw", 0.0018, 0.001, head + side * step + flat * 0.004 + Vector((0, 0, 0.0024)), p.alu, 0.0003, sides=32)

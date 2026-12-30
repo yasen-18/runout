@@ -36,7 +36,8 @@ samples = args.samples or (48 if args.draft else 190)
 
 
 def run(*command):
-    subprocess.run([str(part) for part in command], check=True)
+    # Rendering takes long and should not slow down whoever uses the PC
+    subprocess.run([str(part) for part in command], check=True, creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS)
 
 
 def blender(script, *arguments):
