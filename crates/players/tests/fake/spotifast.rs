@@ -28,6 +28,8 @@ fn main() {
     match mode.trim() {
         "playing" => print(&format!("playing{TRACK}{EXTRAS}\n")),
         "paused" => print(&format!("paused{TRACK}{EXTRAS}\n")),
+        // Whatever the `tsv` file next to the exe says, for trying the app by hand.
+        "file" => write(&std::fs::read(exe.with_extension("tsv")).unwrap_or_default()),
         "stopped" => print("stopped\n"),
         "nine" => print(&format!("playing{TRACK}\n")),
         "fourteen" => print(&format!("playing{TRACK}{EXTRAS}\tnew\tnewer\n")),

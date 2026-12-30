@@ -12,7 +12,8 @@ use crate::art::Failure;
 const MOST_RECENT: usize = 5;
 
 /// How long a new track may go without its best cover before the next best is used. Spotifast's
-/// media session usually has the picture within a moment, which saves a download.
+/// media session usually has the picture within a moment, which saves a download. After starting
+/// it also takes a moment until the media sessions are known at all.
 const PATIENCE: Duration = Duration::from_millis(1500);
 
 const FIRST_RETRY: Duration = Duration::from_secs(2);
@@ -45,6 +46,7 @@ enum Progress {
 }
 
 pub struct Show {
+    started: Instant,
     spin: Spin,
     track: Option<Track>,
     track_since: Instant,
@@ -60,6 +62,7 @@ pub struct Show {
 impl Show {
     pub fn new(now: Instant, animations: bool) -> Self {
         Self {
+            started: now,
             spin: Spin::default(),
             track: None,
             track_since: now,
@@ -95,7 +98,8 @@ impl Show {
             self.chosen = None;
         }
         self.track = Some(track.clone());
-        self.offer = offer(reading, track, all);
+        let sessions_known = now >= self.started + PATIENCE;
+        self.offer = offer(reading, track, all, sessions_known);
         self.choose(now);
     }
 
@@ -264,7 +268,7 @@ fn is_same_kind(a: &Art, b: &Art) -> bool {
 }
 
 /// The best cover for the reading's track, and whether nothing better can be expected.
-fn offer(reading: &Reading, track: &Track, all: &[Reading]) -> (Art, bool) {
+fn offer(reading: &Reading, track: &Track, all: &[Reading], sessions_known: bool) -> (Art, bool) {
     let own = &reading.snapshot.art;
     if reading.source != SourceId::Spotifast {
         return (own.clone(), *own != Art::None);
@@ -282,7 +286,7 @@ fn offer(reading: &Reading, track: &Track, all: &[Reading]) -> (Art, bool) {
     }
     let at_once = match own {
         Art::None => false,
-        Art::Web(_) => session.is_none(),
+        Art::Web(_) => sessions_known && session.is_none(),
         Art::LocalFile(_) | Art::Embedded(_) => true,
     };
     (own.clone(), at_once)
@@ -364,7 +368,7 @@ mod tests {
             let now = Instant::now();
             Self {
                 show: Show::new(now, true),
-                now,
+                now: now + PATIENCE,
             }
         }
 
@@ -430,6 +434,17 @@ mod tests {
         stage.wait(PATIENCE / 2);
         stage.read(&[cli("B", web("b")), session("B", embedded("b"))]);
         assert_eq!(stage.next_load(), Some(embedded("b")));
+    }
+
+    #[test]
+    fn right_after_starting_the_session_may_still_be_unknown() {
+        let mut stage = Stage::new();
+        stage.now = stage.show.started;
+        stage.read(&[cli("A", web("a"))]);
+        assert_eq!(stage.next_load(), None);
+        stage.wait(PATIENCE / 2);
+        stage.read(&[cli("A", web("a")), session("A", embedded("a"))]);
+        assert_eq!(stage.next_load(), Some(embedded("a")));
     }
 
     #[test]
