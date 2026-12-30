@@ -8,6 +8,7 @@ pub mod disc;
 pub mod explore;
 pub mod geometry;
 pub mod host;
+pub mod log;
 pub mod metrics;
 mod order;
 pub mod render;

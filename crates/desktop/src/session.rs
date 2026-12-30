@@ -13,6 +13,7 @@ use crate::control::{Control, Waker};
 use crate::explore;
 use crate::geometry::Rect;
 use crate::host::{Child, EXPLORER_RESTARTED, Listener, ListenerHandle, WATCHER_FAILED};
+use crate::log::log;
 use crate::order::OrderWatch;
 use crate::render::{self, Error, Report, SurfaceMode};
 use crate::retry::Retry;
@@ -129,7 +130,7 @@ impl Session {
     }
 
     fn rebuild(&mut self, reason: &'static str) {
-        println!("rebuild: {reason}");
+        log!("rebuild: {reason}");
         if reason == EXPLORER_RESTARTED {
             // Whatever failed before did so without Explorer.
             self.retry = Retry::default();
@@ -155,7 +156,7 @@ impl Session {
         // Attaching reads the current state of everything, so it answers all earlier requests.
         self.listener.forget_requests();
         if let Err(error) = self.attach() {
-            println!("attach failed: {error}");
+            log!("attach failed: {error}");
             self.problem = Some(error.to_string());
             // Do not leave a half-placed window visible while waiting to retry.
             self.detach();
@@ -165,7 +166,7 @@ impl Session {
 
     fn retry_later(&mut self, worked_for: Duration) {
         let delay = self.retry.after_failure(worked_for);
-        println!("failure {}, next try in {delay:?}", self.retry.failures());
+        log!("failure {}, next try in {delay:?}", self.retry.failures());
         self.listener.forget_requests();
         self.listener.schedule("retry", delay.as_millis() as u32);
     }
@@ -181,7 +182,7 @@ impl Session {
 
         // Before our windows, so that no change around them goes unseen.
         self.order = OrderWatch::start(plan.parent, self.listener.handle())
-            .inspect_err(|error| println!("cannot watch the window order: {error}"))
+            .inspect_err(|error| log!("cannot watch the window order: {error}"))
             .ok();
         self.plan = Some(plan);
         for monitor in &monitors {
@@ -207,13 +208,13 @@ impl Session {
                 monitors,
                 None,
                 move |covered| {
-                    println!("covered: {covered:?}");
+                    log!("covered: {covered:?}");
                     for (control, covered) in controls.iter().zip(covered) {
                         control.hold(*covered);
                     }
                 },
                 move |error| {
-                    println!("cannot watch for covered desktops: {error}");
+                    log!("cannot watch for covered desktops: {error}");
                     listener.watcher_failed();
                 },
             )?);
@@ -237,7 +238,7 @@ impl Session {
             if order == Order::Right {
                 continue;
             }
-            println!("order: {} is {order:?}, moving it back", pane.child.id());
+            log!("order: {} is {order:?}, moving it back", pane.child.id());
             lost |= order == Order::Missing || pane.child.place_below(plan.insert_after).is_err();
         }
         if lost {
@@ -253,9 +254,10 @@ impl Session {
         let listener = self.listener.handle();
         let child = Child::new(plan, monitor, mode, control.clone(), listener)?;
         let window = child.id();
-        println!(
+        log!(
             "attached {window} for {monitor:?} to {} ({:?}, {mode:?})",
-            plan.parent, plan.layout
+            plan.parent,
+            plan.layout
         );
 
         let size = (monitor.width() as u32, monitor.height() as u32);
@@ -271,7 +273,7 @@ impl Session {
                     let scene = factory(monitor, &waker);
                     render::run(window, size, mode, &thread_control, scene, |stats| {
                         if log_fps {
-                            println!(
+                            log!(
                                 "{:.1} fps, longest frame {:.1} ms",
                                 stats.fps,
                                 stats.longest.as_secs_f64() * 1000.0
@@ -283,7 +285,7 @@ impl Session {
                     Ok(result) => result.map_err(|error| error.to_string()),
                     Err(panic) => Err(format!("renderer panicked: {}", panic_text(&*panic))),
                 };
-                println!("renderer {window}: {outcome:?}");
+                log!("renderer {window}: {outcome:?}");
                 if thread_control.mark_ended() {
                     listener.renderer_failed();
                 }
@@ -303,7 +305,7 @@ impl Session {
         if let Some(watcher) = self.watcher.take() {
             let counters = &watcher.counters;
             let checks = counters.checks.load(Ordering::Relaxed);
-            println!(
+            log!(
                 "coverage: {} events, {checks} checks, {:.2} ms each",
                 counters.events.load(Ordering::Relaxed),
                 counters.check_nanos.load(Ordering::Relaxed) as f64 / checks.max(1) as f64 / 1e6

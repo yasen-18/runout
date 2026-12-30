@@ -53,7 +53,8 @@ impl fmt::Display for ParseError {
                     "only {count} fields, expected {OLDEST_FIELD_COUNT} or more"
                 )
             }
-            Self::BadField { name, value } => write!(f, "unexpected {name}: {value:?}"),
+            // Not the value: with shifted fields it can be a title, which has no place in a log.
+            Self::BadField { name, .. } => write!(f, "unexpected {name}"),
         }
     }
 }
