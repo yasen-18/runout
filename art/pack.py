@@ -91,6 +91,9 @@ with open(OUT / "room.bin", "wb") as f:
         data = png(rgb9e5(layer).astype("<u4").view(np.uint8).reshape(height, width, 4))
         f.write(struct.pack("<I", len(data)) + data)
 
+total = blender_tone(np.sum(layers, axis=0) * 2 ** json.loads((RENDER / "geometry.json").read_text())["exposure"])
+np.save(RENDER / "sum.npy", np.rint(total * 255).astype(np.uint8))
+
 masks = np.concatenate([read(f"mask{i}") for i in range(3)], axis=-1)
 recent = masks[..., 3:8]
 index = np.where(recent.sum(axis=-1) >= 0.5, 40 * (recent.argmax(axis=-1) + 1), 0)

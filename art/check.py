@@ -1,7 +1,7 @@
 """Rebuilds the picture from the asset files alone, as the app will, and compares it with Blender's own.
 
-python art/check.py ASSET_DIR BLENDER_PNG OUT_DIR
-Also writes OUT_DIR/cards.png, a numbered test card in every picture area.
+python art/check.py ASSET_DIR RENDER_DIR
+Also writes RENDER_DIR/cards.png, a numbered test card in every picture area.
 """
 import io
 import json
@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-ASSETS, OUT = Path(sys.argv[1]), Path(sys.argv[3])
+ASSETS, OUT = Path(sys.argv[1]), Path(sys.argv[2])
 NAMES = ["cover", "label", "picture"] + [f"recent{i}" for i in range(5)]
 
 
@@ -90,7 +90,6 @@ def homography(corners):
 
 
 def main():
-    OUT.mkdir(parents=True, exist_ok=True)
     scene = json.loads((ASSETS / "scene.json").read_text())
     layers, lut = load_room(), load_tone()
     h, w = layers.shape[1:3]
@@ -100,7 +99,9 @@ def main():
 
     rebuilt = np.rint(tone(light, lut) * 255)
     Image.fromarray(rebuilt.astype(np.uint8)).save(OUT / "rebuilt.png")
-    report("against Blender's picture", rebuilt, np.asarray(Image.open(sys.argv[2]).convert("RGB")).astype(float))
+    # The first differs only by packing and the table, the second also by how the denoiser treats separate layers
+    report("against Blender's tone curve on the same layers", rebuilt, np.load(OUT / "sum.npy").astype(float))
+    report("against Blender's full render", rebuilt, np.asarray(Image.open(OUT / "full.png").convert("RGB")).astype(float))
 
     masks = Image.open(ASSETS / "masks.png")
     assert masks.mode == "RGBA" and masks.size == (w, h)

@@ -44,7 +44,7 @@ def nodes(m):
 
 
 def wood(name, dark, light, scale, rough, coat=0.0, stretch=(1, 14, 14)):
-    """Grain runs along the object's X axis."""
+    """Grain runs along the object's X axis, with short dark pores a few millimetres apart, as in mahogany."""
     m = material(name, light, rough, Coat_Weight=coat, Coat_Roughness=0.12)
     n, l, b = nodes(m)
     co = n.new("ShaderNodeTexCoord")
@@ -74,7 +74,22 @@ def wood(name, dark, light, scale, rough, coat=0.0, stretch=(1, 14, 14)):
     l.new(big.outputs["Fac"], mix.inputs["A"])
     l.new(fine.outputs["Fac"], mix.inputs["B"])
     l.new(mix.outputs["Result"], ramp.inputs["Fac"])
-    l.new(ramp.outputs["Color"], b.inputs["Base Color"])
+    along = n.new("ShaderNodeMapping")
+    along.inputs["Scale"].default_value = (22, 340, 340)
+    pores = n.new("ShaderNodeTexNoise")
+    pores.inputs["Scale"].default_value = 1.0
+    pores.inputs["Detail"].default_value = 2
+    depth = n.new("ShaderNodeMapRange")
+    depth.inputs["From Min"].default_value, depth.inputs["From Max"].default_value = 0.36, 0.5
+    depth.inputs["To Min"].default_value, depth.inputs["To Max"].default_value = 0.5, 1.1
+    grain = n.new("ShaderNodeVectorMath")
+    grain.operation = "SCALE"
+    l.new(co.outputs["Object"], along.inputs["Vector"])
+    l.new(along.outputs["Vector"], pores.inputs["Vector"])
+    l.new(pores.outputs["Fac"], depth.inputs["Value"])
+    l.new(ramp.outputs["Color"], grain.inputs[0])
+    l.new(depth.outputs["Result"], grain.inputs["Scale"])
+    l.new(grain.outputs["Vector"], b.inputs["Base Color"])
     l.new(mix.outputs["Result"], bump.inputs["Height"])
     l.new(bump.outputs["Normal"], b.inputs["Normal"])
     return m
@@ -376,7 +391,7 @@ def point(name, group, at, power, color, radius):
 
 point("lamp_light", "lamp", L + Vector((0, 0, 0.215)), 13, (1.0, 0.46, 0.18), 0.03).visible_camera = False
 # Between lamp and wall, unseen itself: the soft amber pool behind the shade
-pool = point("pool", "lamp", L + Vector((0, 0.15, 0.25)), 1.1, (1.0, 0.4, 0.12), 0.05)
+pool = point("pool", "lamp", L + Vector((0.07, 0.14, 0.19)), 1.5, (1.0, 0.33, 0.08), 0.05)
 pool.visible_camera = pool.visible_transmission = pool.visible_glossy = False
 point("left_lamp", "left", (-1.12, 0.2, 0.36), 18, (1.0, 0.52, 0.3), 0.04)
 point("right_lamp", "right", (1.22, 0.25, 0.42), 7, (1.0, 0.36, 0.09), 0.08)

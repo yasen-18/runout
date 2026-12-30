@@ -33,4 +33,4 @@ def blender(script, *arguments):
 if not args.pack_only:
     blender("room/room.py", render, height, samples, args.threads)
 blender("pack.py", render, args.out)
-subprocess.run([sys.executable, ART / "check.py", args.out, render / "full.png", render], check=True)
+subprocess.run([sys.executable, ART / "check.py", args.out, render], check=True)
