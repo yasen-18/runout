@@ -5,7 +5,7 @@ struct Room {
     bulb: vec4f,
     // Exposure factor, log2 of the table's ends, table size.
     tone: vec4f,
-    // How far cover, stack and text have faded to their new state.
+    // How far the cover and the text have faded to their new state.
     fade: vec4f,
     // Cosine and sine of the record's angle, number of lights.
     turn: vec4f,
@@ -13,6 +13,9 @@ struct Room {
     text: vec4f,
     // From pixels to 0..1 on the art: cover, label, picture, recent 0 to 4.
     planes: array<mat3x3f, 8>,
+    // The part of the screen with pictures of its own for every number of records in the stack: left,
+    // top, width and height in pixels.
+    stack: vec4f,
     // Extra light on the cover on the stand, and 1 if the background is left out.
     stand: vec4f,
     // Colour of the text and how dark the edge around it is.
@@ -21,7 +24,7 @@ struct Room {
 
 @group(0) @binding(0) var<uniform> room: Room;
 @group(0) @binding(1) var layers: texture_2d_array<f32>;
-// Layer 0: what `read_masks` in room.rs gives. Layer 1, only without background: how much of the
+// Layer 0: what `areas` in pictures.rs gives. Layer 1, only without background: how much of the
 // pixel is one of the things, and how dark their shadow is.
 @group(0) @binding(2) var masks: texture_2d_array<f32>;
 @group(0) @binding(3) var tone_table: texture_3d<f32>;
@@ -30,16 +33,17 @@ struct Room {
 @group(0) @binding(6) var picture: texture_2d<f32>;
 @group(0) @binding(7) var cover_from: texture_2d<f32>;
 @group(0) @binding(8) var cover_to: texture_2d<f32>;
-@group(0) @binding(9) var recent_from_0: texture_2d<f32>;
-@group(0) @binding(10) var recent_from_1: texture_2d<f32>;
-@group(0) @binding(11) var recent_from_2: texture_2d<f32>;
-@group(0) @binding(12) var recent_from_3: texture_2d<f32>;
-@group(0) @binding(13) var recent_from_4: texture_2d<f32>;
-@group(0) @binding(14) var recent_to_0: texture_2d<f32>;
-@group(0) @binding(15) var recent_to_1: texture_2d<f32>;
-@group(0) @binding(16) var recent_to_2: texture_2d<f32>;
-@group(0) @binding(17) var recent_to_3: texture_2d<f32>;
-@group(0) @binding(18) var recent_to_4: texture_2d<f32>;
+// The sleeves of the stack, lowest first.
+@group(0) @binding(9) var recent_0: texture_2d<f32>;
+@group(0) @binding(10) var recent_1: texture_2d<f32>;
+@group(0) @binding(11) var recent_2: texture_2d<f32>;
+@group(0) @binding(12) var recent_3: texture_2d<f32>;
+@group(0) @binding(13) var recent_4: texture_2d<f32>;
+// The lights around the stack with so many records in it: only that part of the screen, or the same
+// as `layers` with all of them.
+@group(0) @binding(14) var stack_layers: texture_2d_array<f32>;
+// Only that part of the screen. Layer 0: what `sleeves` in pictures.rs gives. Layer 1: as in `masks`.
+@group(0) @binding(15) var stack_masks: texture_2d_array<f32>;
 
 // One triangle that covers the screen; the scissor rectangle cuts it down.
 @vertex
@@ -81,32 +85,37 @@ fn cover(s: Spot) -> vec3f {
     return colour;
 }
 
-fn recent(index: u32, s: Spot) -> vec3f {
-    var from_: vec4f;
-    var to: vec4f;
+fn recent(index: u32, position: vec2f) -> vec3f {
+    let s = spot(3u + index, position);
     switch index {
-        case 0u: {
-            from_ = textureSampleGrad(recent_from_0, art_sampler, s.at, s.dx, s.dy);
-            to = textureSampleGrad(recent_to_0, art_sampler, s.at, s.dx, s.dy);
-        }
-        case 1u: {
-            from_ = textureSampleGrad(recent_from_1, art_sampler, s.at, s.dx, s.dy);
-            to = textureSampleGrad(recent_to_1, art_sampler, s.at, s.dx, s.dy);
-        }
-        case 2u: {
-            from_ = textureSampleGrad(recent_from_2, art_sampler, s.at, s.dx, s.dy);
-            to = textureSampleGrad(recent_to_2, art_sampler, s.at, s.dx, s.dy);
-        }
-        case 3u: {
-            from_ = textureSampleGrad(recent_from_3, art_sampler, s.at, s.dx, s.dy);
-            to = textureSampleGrad(recent_to_3, art_sampler, s.at, s.dx, s.dy);
-        }
-        default: {
-            from_ = textureSampleGrad(recent_from_4, art_sampler, s.at, s.dx, s.dy);
-            to = textureSampleGrad(recent_to_4, art_sampler, s.at, s.dx, s.dy);
-        }
+        case 0u: { return ink(textureSampleGrad(recent_0, art_sampler, s.at, s.dx, s.dy)); }
+        case 1u: { return ink(textureSampleGrad(recent_1, art_sampler, s.at, s.dx, s.dy)); }
+        case 2u: { return ink(textureSampleGrad(recent_2, art_sampler, s.at, s.dx, s.dy)); }
+        case 3u: { return ink(textureSampleGrad(recent_3, art_sampler, s.at, s.dx, s.dy)); }
+        default: { return ink(textureSampleGrad(recent_4, art_sampler, s.at, s.dx, s.dy)); }
     }
-    return mix(ink(from_), ink(to), room.fade.y);
+}
+
+// What the sleeves leave of the light at a pixel of `stack_masks`.
+fn sleeves(at: vec2i, position: vec2f) -> vec3f {
+    let packed = textureLoad(stack_masks, at, 0, 0);
+    if packed.g == 0.0 {
+        return vec3f(1.0);
+    }
+    let pair = u32(round(packed.r * 255.0));
+    var colour = vec3f(1.0 - packed.g - packed.b) + recent(pair % 8u, position) * packed.g;
+    if packed.b > 0.0 {
+        colour += recent(pair / 8u, position) * packed.b;
+    }
+    return colour;
+}
+
+fn all_lights(from_: texture_2d_array<f32>, pixel: vec2i) -> vec3f {
+    var light = vec3f(0.0);
+    for (var i = 0u; i < u32(room.turn.z); i++) {
+        light += textureLoad(from_, pixel, i, 0).rgb * room.weights[i / 4u][i % 4u];
+    }
+    return light;
 }
 
 // Soft light around the bulb: what a lens and the eye add. Sizes in bulb radii.
@@ -131,10 +140,17 @@ fn dither(position: vec2f) -> f32 {
 
 fn shade(position: vec2f, mask: vec4f) -> vec4f {
     let pixel = vec2i(position);
+    let in_stack = pixel - vec2i(room.stack.xy);
+    let stack = all(in_stack >= vec2i(0)) && all(in_stack < vec2i(room.stack.zw));
     var things = 1.0;
     var shadow = 0.0;
     if room.stand.w > 0.0 {
-        let cut = textureLoad(masks, pixel, 1, 0);
+        var cut = vec2f(0.0);
+        if stack {
+            cut = textureLoad(stack_masks, in_stack, 1, 0).rg;
+        } else {
+            cut = textureLoad(masks, pixel, 1, 0).rg;
+        }
         things = cut.r;
         shadow = cut.g;
         if things == 0.0 {
@@ -142,8 +158,12 @@ fn shade(position: vec2f, mask: vec4f) -> vec4f {
         }
     }
     var light = vec3f(0.0);
-    for (var i = 0u; i < u32(room.turn.z); i++) {
-        light += textureLoad(layers, pixel, i, 0).rgb * room.weights[i / 4u][i % 4u];
+    if stack {
+        let whole_screen = all(textureDimensions(stack_layers) == textureDimensions(layers));
+        light = all_lights(stack_layers, select(in_stack, pixel, whole_screen));
+        light *= sleeves(in_stack, position);
+    } else {
+        light = all_lights(layers, pixel);
     }
     // The picture areas are white in the room, so the colour there is light times art.
     if mask.r > 0.0 {
@@ -158,13 +178,6 @@ fn shade(position: vec2f, mask: vec4f) -> vec4f {
         let s = spot(2u, position);
         let art = ink(textureSampleGrad(picture, art_sampler, s.at, s.dx, s.dy));
         light *= mix(vec3f(1.0), art, mask.b);
-    }
-    // Packed by `pack_recent` in room.rs.
-    let packed = u32(round(mask.a * 255.0));
-    if packed > 0u {
-        let index = (packed - 1u) / 40u;
-        let share = f32((packed - 1u) % 40u + 1u) / 40.0;
-        light *= mix(vec3f(1.0), recent(index, spot(3u + index, position)), share);
     }
     let colour = saturate(display(light + glow(position)) + dither(position));
     return vec4f(colour * things, things + (1.0 - things) * shadow);

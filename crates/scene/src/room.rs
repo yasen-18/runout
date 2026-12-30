@@ -1,25 +1,15 @@
 //! The room's files, written by `art/build.py`. Formats: docs/tasks/2-art.md.
 
-use std::fs::File;
-use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::DVec2;
 use windows::Data::Json::{JsonArray, JsonObject, JsonValueType};
 use windows::core::h;
 
 use crate::Error;
-use crate::geometry::{Fit, Quad};
-use crate::image::Rows;
+use crate::geometry::{Area, Fit, Quad};
 use crate::motion::RECENT;
-use crate::resample::{Axis, resample};
-use crate::rgb9e5;
-
-const ROOM_HEADER: u64 = 20;
-const LARGEST_SIDE: u32 = 16384;
-/// The shader has room for this many.
-pub const MOST_LAYERS: usize = 8;
+use crate::pictures::Pictures;
 
 pub struct Tone {
     pub size: u32,
@@ -45,6 +35,9 @@ pub struct Room {
     pub label: Option<Quad>,
     pub picture: Option<Quad>,
     pub recent: [Option<Quad>; RECENT],
+    /// Left, top, width and height of the part, in pixels of the room's picture, that has pictures of
+    /// its own for fewer records in the stack.
+    pub stack_area: Option<[u32; 4]>,
     pub bulb: Option<Bulb>,
     /// Extra light on the cover on the stand: red, green, blue.
     pub stand_light: Option<[f32; 3]>,
@@ -107,6 +100,7 @@ impl Room {
             label: quad("label")?,
             picture: quad("picture")?,
             recent,
+            stack_area: stack_area(&json, size)?,
             bulb,
             stand_light: stand_light(&json)?,
             exposure: json.GetNamedNumber(h!("exposure"))?,
@@ -118,208 +112,51 @@ impl Room {
         })
     }
 
-    /// Calls `write` with each layer, already scaled to the screen. Unpacks one at a time, so that
-    /// only as many are in memory as the caller keeps. Setting `stop` ends it early with an error.
-    pub fn read_layers(
-        &self,
-        fit: &Fit,
-        screen: (u32, u32),
-        stop: &AtomicBool,
-        mut write: impl FnMut(u32, Vec<u32>),
-    ) -> Result<(), Error> {
-        let path = self.folder.join("room.bin");
-        let file = File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let mut left = file.metadata()?.len();
-        let mut file = BufReader::new(file);
-        let mut magic = [0; 8];
-        read_exact(&mut file, &mut magic)?;
-        let size = (read_u32(&mut file)?, read_u32(&mut file)?);
-        let count = read_u32(&mut file)?;
-        if &magic != b"RNOUT2\0\0" || size != self.size {
-            return Err("room.bin does not match scene.json".into());
-        }
-        if !(1..=LARGEST_SIDE).contains(&size.0) || !(1..=LARGEST_SIDE).contains(&size.1) {
-            return Err(format!("room.bin has an impossible size: {}x{}", size.0, size.1).into());
-        }
-        if count as usize != self.lights.len() || !(1..=MOST_LAYERS).contains(&self.lights.len()) {
-            return Err(format!("room.bin has {count} layers, not {}", self.lights.len()).into());
-        }
-
-        let (columns, rows) = self.axes(fit, screen, 1.0);
-        let width = size.0 as usize;
-        let mut bytes = vec![0; width * 4];
-        left -= ROOM_HEADER;
-        for layer in 0..count {
-            let length = u64::from(read_u32(&mut file)?);
-            left = left
-                .checked_sub(length + 4)
-                .ok_or("room.bin is too short")?;
-            let mut packed = vec![0; length as usize];
-            read_exact(&mut file, &mut packed)?;
-            let picture = Rows::open(&packed)?;
-            if (picture.width, picture.height) != size {
-                return Err(format!("layer {layer} in room.bin has another size").into());
-            }
-            let mut failure = None;
-            let mut output = Vec::with_capacity(screen.0 as usize * screen.1 as usize);
-            resample::<3>(
-                &columns,
-                &rows,
-                width,
-                |y, row| {
-                    if failure.is_some() {
-                        return;
-                    }
-                    if stop.load(Ordering::Relaxed) {
-                        failure = Some("no longer wanted".into());
-                    } else if let Err(error) = picture.read(y as u32, &mut bytes) {
-                        failure = Some(error);
-                    }
-                    for (pixel, value) in row.iter_mut().zip(bytes.as_chunks().0) {
-                        *pixel = rgb9e5::decode(u32::from_le_bytes(*value));
-                    }
-                },
-                |_, row| output.extend(row.iter().map(|pixel| rgb9e5::encode(*pixel))),
-            );
-            if let Some(error) = failure {
-                return Err(format!("layer {layer} in room.bin: {error}").into());
-            }
-            write(layer, output);
-        }
-        Ok(())
-    }
-
-    /// RGBA masks at screen size. Red, green, blue: how much of the pixel is cover, label and
-    /// picture. Alpha: see `pack_recent`.
-    pub fn read_masks(&self, fit: &Fit, screen: (u32, u32)) -> Result<Vec<u8>, Error> {
-        let (width, height, pixels) = crate::image::load(&self.folder.join("masks.png"))?;
-        if (width, height) != self.size {
-            return Err("masks.png does not match scene.json".into());
-        }
-        // The recent covers have hard edges in the file, so they get a slightly wider filter.
-        let (columns, rows) = self.axes(fit, screen, 1.4);
-        let (sharp_columns, sharp_rows) = self.axes(fit, screen, 1.0);
-        let source = pixels.as_chunks::<4>().0;
-        let source_row = |y: usize| &source[y * width as usize..][..width as usize];
-        let mut output = vec![0; screen.0 as usize * screen.1 as usize * 4];
-        let output_row = screen.0 as usize * 4;
-        resample::<3>(
-            &sharp_columns,
-            &sharp_rows,
-            width as usize,
-            |y, row| {
-                for (pixel, [r, g, b, _]) in row.iter_mut().zip(source_row(y)) {
-                    *pixel = [*r, *g, *b].map(f32::from);
-                }
-            },
-            |y, row| {
-                let output = output[y * output_row..][..output_row]
-                    .as_chunks_mut::<4>()
-                    .0;
-                for (output, pixel) in output.iter_mut().zip(row) {
-                    for (output, value) in output.iter_mut().zip(pixel) {
-                        *output = value.round() as u8;
-                    }
-                }
-            },
-        );
-        resample::<RECENT>(
-            &columns,
-            &rows,
-            width as usize,
-            |y, row| {
-                for (pixel, [.., index]) in row.iter_mut().zip(source_row(y)) {
-                    *pixel = [0.0; RECENT];
-                    if let Some(share) = (usize::from(*index) / 40)
-                        .checked_sub(1)
-                        .and_then(|index| pixel.get_mut(index))
-                    {
-                        *share = 1.0;
-                    }
-                }
-            },
-            |y, row| {
-                let output = output[y * output_row..][..output_row]
-                    .as_chunks_mut::<4>()
-                    .0;
-                for (output, shares) in output.iter_mut().zip(row) {
-                    output[3] = pack_recent(shares);
-                }
-            },
-        );
-        Ok(output)
-    }
-
-    /// For the room without its background, RGBA at screen size. Red: how much of the pixel is one of
-    /// the things. Green: how dark their shadow is. All 0 beyond the room's picture.
-    pub fn read_cutout(&self, fit: &Fit, screen: (u32, u32)) -> Result<Vec<u8>, Error> {
-        let (width, height, pixels) = crate::image::load(&self.folder.join("cutout.png"))?;
-        if (width, height) != self.size {
-            return Err("cutout.png does not match scene.json".into());
-        }
-        let source = pixels.as_chunks::<4>().0;
-        let (columns, rows) = self.axes(fit, screen, 1.0);
-        let inside = |at: usize, origin: f64, length: u32| {
-            let at = origin + (at as f64 + 0.5) / fit.scale;
-            (0.0..f64::from(length)).contains(&at)
+    /// The part of the screen that changes with the stack.
+    pub fn stack_on_screen(&self, fit: &Fit, screen: (u32, u32)) -> Option<Area> {
+        let Some(area) = self.stack_area else {
+            let corners = self.recent.iter().flatten().flatten();
+            return Area::around(corners.map(|corner| fit.place(*corner)), 2.0, screen);
         };
-        let mut output = Vec::with_capacity(screen.0 as usize * screen.1 as usize * 4);
-        resample::<2>(
-            &columns,
-            &rows,
-            width as usize,
-            |y, row| {
-                let source = &source[y * width as usize..][..width as usize];
-                for (pixel, [things, shadow, ..]) in row.iter_mut().zip(source) {
-                    *pixel = [*things, *shadow].map(f32::from);
-                }
-            },
-            |y, row| {
-                let row_inside = inside(y, fit.origin.y, height);
-                output.extend(row.iter().enumerate().flat_map(|(x, pixel)| {
-                    if row_inside && inside(x, fit.origin.x, width) {
-                        [pixel[0].round() as u8, pixel[1].round() as u8, 0, 0]
-                    } else {
-                        [0; 4]
-                    }
-                }));
-            },
-        );
-        Ok(output)
+        Area::inside(area, fit, screen)
     }
 
-    fn axes(&self, fit: &Fit, screen: (u32, u32), softness: f64) -> (Axis, Axis) {
-        let axis = |source: u32, output: u32, origin| {
-            Axis::new(
-                source as usize,
-                output as usize,
-                origin,
-                fit.scale,
-                softness,
-            )
-        };
-        (
-            axis(self.size.0, screen.0, fit.origin.x),
-            axis(self.size.1, screen.1, fit.origin.y),
-        )
+    /// The room's own big pictures, for a screen it lies on like this.
+    pub fn pictures(&self, fit: &Fit) -> Pictures {
+        let folder = self.folder.clone();
+        Pictures::new(folder, self.size, self.lights.len(), fit, DVec2::ZERO)
+    }
+
+    /// The same for the part around the stack while only `count` records lie there. `None` if the
+    /// room has no such pictures.
+    pub fn stack_pictures(&self, fit: &Fit, count: usize) -> Option<Pictures> {
+        let [x, y, width, height] = self.stack_area?;
+        let folder = self.folder.join("stack").join(count.to_string());
+        let corner = DVec2::new(f64::from(x), f64::from(y));
+        let lights = self.lights.len();
+        Some(Pictures::new(folder, (width, height), lights, fit, corner))
     }
 }
 
-/// One byte for the sleeve that fills most of a pixel and how much of the pixel is covered by any
-/// of them: 0 is none, else 1 + 40 * index + (40 steps of coverage - 1).
-fn pack_recent(shares: &[f32; RECENT]) -> u8 {
-    let mut most = 0;
-    for (i, share) in shares.iter().enumerate() {
-        if *share > shares[most] {
-            most = i;
+fn stack_area(json: &JsonObject, size: DVec2) -> Result<Option<[u32; 4]>, Error> {
+    let name = h!("stack_area");
+    if !json.HasKey(name)? {
+        return Ok(None);
+    }
+    let values = json.GetNamedArray(name)?;
+    let mut area = [0; 4];
+    for (i, value) in area.iter_mut().enumerate() {
+        let number = values.GetNumberAt(i as u32)?;
+        *value = number as u32;
+        if f64::from(*value) != number {
+            return Err("stack_area is not in whole pixels".into());
         }
     }
-    let steps = (shares.iter().sum::<f32>() * 40.0).round().min(40.0) as u8;
-    if steps == 0 {
-        0
-    } else {
-        most as u8 * 40 + steps
+    let [x, y, width, height] = area.map(f64::from);
+    if width < 1.0 || height < 1.0 || x + width > size.x || y + height > size.y {
+        return Err("stack_area lies outside the picture".into());
     }
+    Ok(Some(area))
 }
 
 /// One number for all colours, or one each.
@@ -368,34 +205,10 @@ fn parse_tone(bytes: &[u8]) -> Result<Tone, Error> {
     })
 }
 
-fn read_exact(file: &mut impl Read, buffer: &mut [u8]) -> Result<(), Error> {
-    file.read_exact(buffer)
-        .map_err(|error| format!("room.bin: {error}").into())
-}
-
-fn read_u32(file: &mut impl Read) -> Result<u32, Error> {
-    let mut bytes = [0; 4];
-    read_exact(file, &mut bytes)?;
-    Ok(u32::from_le_bytes(bytes))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::synthetic;
-
-    fn unscaled() -> Fit {
-        Fit::cover(synthetic::SIZE, synthetic::SIZE)
-    }
-
-    #[test]
-    fn recent_covers_keep_their_index_and_edge() {
-        assert_eq!(pack_recent(&[0.0; 5]), 0);
-        assert_eq!(pack_recent(&[1.0, 0.0, 0.0, 0.0, 0.0]), 40);
-        assert_eq!(pack_recent(&[0.0, 0.0, 0.0, 0.0, 1.0]), 200);
-        assert_eq!(pack_recent(&[0.0, 0.0, 0.5, 0.0, 0.0]), 100);
-        assert_eq!(pack_recent(&[0.0, 0.3, 0.7, 0.0, 0.0]), 120);
-    }
 
     #[test]
     fn a_damaged_tone_table_is_refused() {
@@ -406,36 +219,6 @@ mod tests {
         let mut wrong = good;
         wrong[0] = b'X';
         assert!(parse_tone(&wrong).is_err());
-    }
-
-    #[test]
-    fn layers_and_masks_come_back_unchanged_at_their_own_size() {
-        let folder = synthetic::folder("same-size");
-        let room = Room::open(folder.path()).expect("synthetic room");
-        assert_eq!(room.lights, synthetic::LIGHTS);
-        let mut layers = Vec::new();
-        room.read_layers(
-            &unscaled(),
-            synthetic::SIZE,
-            &AtomicBool::new(false),
-            |_, pixels| {
-                layers.push(pixels);
-            },
-        )
-        .expect("layers");
-        for (i, layer) in layers.iter().enumerate() {
-            for (at, value) in layer.iter().enumerate() {
-                let (x, y) = (at as u32 % synthetic::SIZE.0, at as u32 / synthetic::SIZE.0);
-                assert_eq!(*value, rgb9e5::encode(synthetic::light(i, x, y)));
-            }
-        }
-        let masks = room
-            .read_masks(&unscaled(), synthetic::SIZE)
-            .expect("masks");
-        for (at, pixel) in masks.as_chunks::<4>().0.iter().enumerate() {
-            let (x, y) = (at as u32 % synthetic::SIZE.0, at as u32 / synthetic::SIZE.0);
-            assert_eq!(pixel[..3], synthetic::mask(x, y)[..3]);
-        }
     }
 
     #[test]
@@ -453,45 +236,23 @@ mod tests {
     }
 
     #[test]
-    fn a_cutout_ends_where_the_picture_does() {
-        let folder = synthetic::folder("cutout");
-        let room = Room::open(folder.path()).expect("synthetic room");
-        let (width, height) = synthetic::SIZE;
-        let same = room
-            .read_cutout(&unscaled(), synthetic::SIZE)
-            .expect("cutout");
-        for (at, pixel) in same.as_chunks::<4>().0.iter().enumerate() {
-            let at = at as u32;
-            assert_eq!(pixel[..2], synthetic::cutout(at % width, at / width)[..2]);
+    fn the_area_of_the_stack_has_to_fit() {
+        let area = |area: &str| {
+            let text = format!(
+                r#"{{"size":[8,6],"layers":["key"],"exposure":0,"quads":{{}},"stack_area":{area}}}"#
+            );
+            Room::parse(&text).map(|room| room.stack_area)
+        };
+        assert_eq!(area("[2,1,6,5]").expect("fits"), Some([2, 1, 6, 5]));
+        for wrong in [
+            "[2,1,7,5]",
+            "[-1,0,3,3]",
+            "[0,0,0,3]",
+            "[0.5,0,3,3]",
+            "[0,0,3]",
+            "3",
+        ] {
+            assert!(area(wrong).is_err(), "{wrong}");
         }
-        let half = Fit::standing(synthetic::SIZE, synthetic::SIZE, 0.5);
-        let small = room.read_cutout(&half, synthetic::SIZE).expect("cutout");
-        for (at, pixel) in small.as_chunks::<4>().0.iter().enumerate() {
-            let (x, y) = (at as u32 % width, at as u32 / width);
-            let inside = (width / 4..width * 3 / 4).contains(&x) && y >= height / 2;
-            assert!(inside || *pixel == [0; 4], "{x} {y}");
-        }
-        assert!(small.contains(&255));
-        std::fs::remove_file(folder.path().join("cutout.png")).expect("removed");
-        assert!(room.read_cutout(&half, synthetic::SIZE).is_err());
-    }
-
-    #[test]
-    fn a_short_or_mismatched_room_is_refused() {
-        let folder = synthetic::folder("short");
-        let path = folder.path().join("room.bin");
-        let bytes = std::fs::read(&path).expect("room.bin");
-        std::fs::write(&path, &bytes[..bytes.len() - 5]).expect("write");
-        let room = Room::open(folder.path()).expect("synthetic room");
-        assert!(
-            room.read_layers(
-                &unscaled(),
-                synthetic::SIZE,
-                &AtomicBool::new(false),
-                |_, _| {}
-            )
-            .is_err()
-        );
-        assert!(Room::open(&folder.path().join("nowhere")).is_err());
     }
 }

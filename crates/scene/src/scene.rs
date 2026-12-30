@@ -3,14 +3,15 @@
 mod covers;
 mod gpu;
 mod live;
+mod stack;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use runout_desktop::scene::{Next, Scene, Target};
 
-use crate::loader::{Loading, Piece};
-use crate::motion::{Art, Changes, Motion, smooth};
+use crate::loader::{Loading, News, Piece};
+use crate::motion::{Art, Changes, Motion, RECENT, smooth};
 use crate::state::{Handle, Look};
 use crate::{Error, log};
 use gpu::{begin, free_upload_memory};
@@ -75,7 +76,7 @@ impl Scene for RoomScene {
             target,
             &self.assets,
             state.look.simplified(),
-            motion.light_clock(),
+            motion,
             self.measure,
         );
         self.stage = Some(stage.map_err(|error| error.to_string())?);
@@ -92,13 +93,16 @@ impl Scene for RoomScene {
             return Err("the room was drawn before it was prepared".into());
         };
         let state = self.handle.get();
-        let changes = motion.step(&state, now);
+        let changes = motion.step(&state, now, |count| stage.has_stack(count));
+        stage.follow_stack(target, motion, state.recent.len().min(RECENT));
         stage
             .follow(target, &self.assets, &state.look.simplified(), motion, now)
             .and_then(|()| stage.draw(target, view, (motion, changes, now)))
             .map_err(|error| error.to_string())?;
         Ok(if changes.moving {
             Next::Vsync
+        } else if changes.waiting {
+            Next::At(now + LOADING_INTERVAL)
         } else {
             stage.next(now)
         })
@@ -109,7 +113,7 @@ impl Scene for RoomScene {
 enum Change {
     None,
     /// The room is there as soon as the loader has sent its description.
-    Loading(Loading, Option<Box<LiveRoom>>),
+    Loading(Look, Loading, Option<Box<LiveRoom>>),
     /// Everything has arrived; covers still have to be uploaded.
     Ready(Box<LiveRoom>),
     /// Waiting for a loader that is no longer wanted, so that only one ever runs.
@@ -131,16 +135,16 @@ impl Stage {
         target: &Target<'_>,
         assets: &Path,
         look: Look,
-        light_clock: f64,
+        motion: &Motion,
         measure: bool,
     ) -> Result<Self, Error> {
         let kit = Kit::new(target, measure)?;
         let mut failed = None;
-        let shown = match load_now(target, &kit, assets, look.clone(), light_clock) {
+        let shown = match load_now(target, &kit, assets, look.clone(), motion) {
             Err(error) if look != Look::default() => {
                 report(&look, &error.to_string());
                 failed = Some(look);
-                load_now(target, &kit, assets, Look::default(), light_clock)?
+                load_now(target, &kit, assets, Look::default(), motion)?
             }
             result => result?,
         };
@@ -150,6 +154,30 @@ impl Stage {
             change: Change::None,
             failed,
         })
+    }
+
+    /// Whether every room on screen can show so many records in its stack.
+    fn has_stack(&self, count: usize) -> bool {
+        let fading_in = match &self.change {
+            Change::Fading(room, _) => Some(room),
+            _ => None,
+        };
+        let mut rooms = std::iter::once(&self.shown).chain(fading_in);
+        rooms.all(|room| room.stack.has(count))
+    }
+
+    /// Takes the next step towards a stack of `wish` records.
+    fn follow_stack(&mut self, target: &Target<'_>, motion: &Motion, wish: usize) {
+        let stack = &motion.stack;
+        let counts = if stack.is_running() {
+            [stack.from.len(), stack.to.len()]
+        } else {
+            [stack.to.len(), wish]
+        };
+        self.shown.stack.follow(target, counts);
+        if let Change::Ready(room) | Change::Fading(room, _) = &mut self.change {
+            room.stack.follow(target, counts);
+        }
     }
 
     /// Takes the next step towards the wished look.
@@ -167,16 +195,16 @@ impl Stage {
         let covers = covers_on_show(motion);
         let was_busy = !matches!(self.change, Change::None);
         self.change = match std::mem::replace(&mut self.change, Change::None) {
-            Change::Loading(mut loading, _) if loading.look != *wish => {
+            Change::Loading(look, mut loading, _) if look != *wish => {
                 loading.stop();
                 Change::Stopping(loading)
             }
-            Change::Loading(loading, room) => match loading.try_next() {
-                None => Change::Loading(loading, room),
-                Some(piece) => {
+            Change::Loading(look, loading, room) => match loading.try_next() {
+                None => Change::Loading(look, loading, room),
+                Some(news) => {
                     let clock = motion.light_clock();
-                    match receive(target, &self.kit, wish, piece, room, clock) {
-                        Ok(Arrival::Partly(room)) => Change::Loading(loading, Some(room)),
+                    match receive(target, &self.kit, wish, news, room, clock) {
+                        Ok(Arrival::Partly(room)) => Change::Loading(look, loading, Some(room)),
                         Ok(Arrival::Complete(room)) => Change::Ready(room),
                         Err(error) => {
                             report(wish, &error.to_string());
@@ -189,7 +217,7 @@ impl Stage {
             Change::Ready(room) if room.look != *wish => Change::None,
             Change::Ready(mut room) => {
                 // One cover a frame, so that no frame takes long.
-                if room.bind_covers(target, &mut self.kit, &covers, 1) {
+                if room.bind_covers(target, &mut self.kit, motion, 1) {
                     Change::Fading(room, now)
                 } else {
                     Change::Ready(room)
@@ -211,8 +239,8 @@ impl Stage {
             self.kit.covers.drop_spare();
         }
         if idle && self.shown.look != *wish && self.failed.is_none() {
-            let loading = Loading::start(assets, wish.clone(), target.size)?;
-            self.change = Change::Loading(loading, None);
+            let loading = Loading::room(assets, wish, target.size)?;
+            self.change = Change::Loading(wish.clone(), loading, None);
         }
         Ok(())
     }
@@ -223,19 +251,18 @@ impl Stage {
         view: &wgpu::TextureView,
         (motion, changes, now): (&Motion, Changes, Instant),
     ) -> Result<(), Error> {
-        let covers = covers_on_show(motion);
         if changes.cover || changes.stack {
-            self.release_covers(&covers);
+            self.release_covers(&covers_on_show(motion));
         }
         let mut encoder = target.device.create_command_encoder(&Default::default());
         let frame = (motion, changes, now);
         self.shown
-            .bind_covers(target, &mut self.kit, &covers, usize::MAX);
+            .bind_covers(target, &mut self.kit, motion, usize::MAX);
         let redrawn = self
             .shown
             .refresh(target, &self.kit, &mut encoder, frame, false)?;
         if let Change::Fading(room, _) = &mut self.change {
-            room.bind_covers(target, &mut self.kit, &covers, usize::MAX);
+            room.bind_covers(target, &mut self.kit, motion, usize::MAX);
             room.refresh(target, &self.kit, &mut encoder, frame, true)?;
         }
         {
@@ -279,7 +306,7 @@ impl Stage {
     }
 }
 
-/// Both states of the cover, then both states of the stack, as the shader numbers them.
+/// Both states of the cover and of the stack.
 fn covers_on_show(motion: &Motion) -> Vec<Art> {
     [&motion.cover.from, &motion.cover.to]
         .into_iter()
@@ -299,18 +326,18 @@ fn receive(
     target: &Target<'_>,
     kit: &Kit,
     look: &Look,
-    piece: Piece,
+    news: News,
     room: Option<Box<LiveRoom>>,
     light_clock: f64,
 ) -> Result<Arrival, Error> {
-    match (piece, room) {
-        (Piece::Room(files, fit), None) => {
+    match (news, room) {
+        (News::Piece(Piece::Room(files, fit)), None) => {
             let room = LiveRoom::new(target, kit, look.clone(), &files, &fit, light_clock)?;
             Ok(Arrival::Partly(Box::new(room)))
         }
-        (Piece::Failed(problem), _) => Err(problem.into()),
-        (Piece::Done, Some(room)) => Ok(Arrival::Complete(room)),
-        (piece, Some(mut room)) => {
+        (News::Failed(problem), _) => Err(problem.into()),
+        (News::Done, Some(room)) => Ok(Arrival::Complete(room)),
+        (News::Piece(piece), Some(mut room)) => {
             room.add(target, &piece);
             Ok(Arrival::Partly(room))
         }
@@ -318,21 +345,25 @@ fn receive(
     }
 }
 
-/// Loads a room while the caller waits, for when there is nothing to show meanwhile.
+/// Loads a room and its stack while the caller waits, for when there is nothing to show meanwhile.
 fn load_now(
     target: &Target<'_>,
     kit: &Kit,
     assets: &Path,
     look: Look,
-    light_clock: f64,
+    motion: &Motion,
 ) -> Result<Box<LiveRoom>, Error> {
-    let loading = Loading::start(assets, look, target.size)?;
+    let loading = Loading::room(assets, &look, target.size)?;
     let mut room = None;
     loop {
-        let piece = loading.next();
-        match receive(target, kit, &loading.look, piece, room, light_clock)? {
+        let news = loading.next();
+        match receive(target, kit, &look, news, room, motion.light_clock())? {
             Arrival::Partly(partly) => room = Some(partly),
-            Arrival::Complete(room) => return Ok(room),
+            Arrival::Complete(mut room) => {
+                let counts = [motion.stack.from.len(), motion.stack.to.len()];
+                room.stack.wait_for(target, counts);
+                return Ok(room);
+            }
         }
         free_upload_memory(target);
     }

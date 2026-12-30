@@ -6,9 +6,14 @@ use runout_desktop::scene::Target;
 use crate::Error;
 use crate::motion::RECENT;
 
-/// The picture, the cover's two states and the stack's two states.
-pub const ARTS: usize = 1 + 2 + 2 * RECENT;
+/// The picture, the cover's two states and the sleeves of the stack.
+pub const ARTS: usize = 1 + 2 + RECENT;
 pub const FIRST_ART_BINDING: u32 = 6;
+/// The lights and then the masks for the area of the stack.
+pub const STACK_BINDINGS: [u32; 2] = [
+    FIRST_ART_BINDING + ARTS as u32,
+    FIRST_ART_BINDING + ARTS as u32 + 1,
+];
 
 /// Milliseconds on the GPU.
 #[derive(Clone, Copy, Debug)]
@@ -21,9 +26,11 @@ pub struct GpuTime {
 
 pub struct Pipelines {
     pub room: wgpu::RenderPipeline,
+    /// The same over what is already there, as much as the blend constant says.
+    pub room_over: wgpu::RenderPipeline,
     pub label: wgpu::RenderPipeline,
     pub copy: wgpu::RenderPipeline,
-    /// The same over what is already there, as much as the blend constant says.
+    /// As `room_over`.
     pub fade: wgpu::RenderPipeline,
     pub text: wgpu::RenderPipeline,
 }
@@ -88,6 +95,7 @@ impl Pipelines {
         });
         Self {
             room: make("vertex", "fragment_room", Some(&layout), format, None),
+            room_over: make("vertex", "fragment_room", Some(&layout), format, partly),
             label: make("vertex", "fragment_label", Some(&layout), format, None),
             copy: make("vertex", "fragment_copy", Some(&copying), format, None),
             fade: make("vertex", "fragment_copy", Some(&copying), format, partly),
@@ -138,6 +146,8 @@ pub fn room_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             .take(ARTS)
             .map(|i| layout_entry(i, flat_picture())),
     );
+    let part = picture(wgpu::TextureViewDimension::D2Array);
+    entries.extend(STACK_BINDINGS.map(|i| layout_entry(i, part)));
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("room"),
         entries: &entries,

@@ -11,6 +11,7 @@ pub mod log;
 pub mod motion;
 pub mod offscreen;
 mod painting;
+mod pictures;
 pub mod resample;
 pub mod rgb9e5;
 pub mod room;

@@ -142,6 +142,25 @@ impl Area {
         })
     }
 
+    /// The screen pixels whose middle lies in a part of the source picture, given as left, top, width
+    /// and height in its pixels.
+    pub fn inside(part: [u32; 4], fit: &Fit, screen: (u32, u32)) -> Option<Self> {
+        let [x, y, width, height] = part.map(f64::from);
+        let limit = DVec2::new(f64::from(screen.0), f64::from(screen.1));
+        let first_after = |corner: DVec2| {
+            let corner = (corner - fit.origin) * fit.scale;
+            (corner - 0.5).ceil().clamp(DVec2::ZERO, limit).as_uvec2()
+        };
+        let low = first_after(DVec2::new(x, y));
+        let size = first_after(DVec2::new(x + width, y + height)) - low;
+        (size.x > 0 && size.y > 0).then_some(Self {
+            x: low.x,
+            y: low.y,
+            width: size.x,
+            height: size.y,
+        })
+    }
+
     pub fn overlap(&self, other: &Self) -> Option<Self> {
         let (x, y) = (self.x.max(other.x), self.y.max(other.y));
         let right = (self.x + self.width).min(other.x + other.width);
@@ -263,6 +282,35 @@ mod tests {
             Some(area(6, 4, 4, 3))
         );
         assert_eq!(area(0, 0, 10, 10).overlap(&area(10, 0, 5, 5)), None);
+    }
+
+    #[test]
+    fn a_part_of_the_source_covers_the_pixels_whose_middle_is_in_it() {
+        let area = |x, y, width, height| {
+            Some(Area {
+                x,
+                y,
+                width,
+                height,
+            })
+        };
+        let same = Fit::cover((100, 50), (100, 50));
+        assert_eq!(
+            Area::inside([10, 20, 30, 5], &same, (100, 50)),
+            area(10, 20, 30, 5)
+        );
+        // Left half cropped away, right half beyond the lower edge.
+        let half = Fit::cover((100, 50), (50, 50));
+        assert_eq!(
+            Area::inside([10, 20, 30, 30], &half, (50, 50)),
+            area(0, 20, 15, 30)
+        );
+        assert_eq!(Area::inside([0, 0, 25, 50], &half, (50, 50)), None);
+        let small = Fit::cover((100, 50), (50, 25));
+        assert_eq!(
+            Area::inside([11, 0, 4, 50], &small, (50, 25)),
+            area(5, 0, 2, 25)
+        );
     }
 
     #[test]

@@ -224,9 +224,10 @@ impl PartialEq for Art {
     }
 }
 
-/// Bottom first, as the room numbers its sleeves. With fewer covers the lower ones are paper.
-pub fn stack(recent: &[Arc<Picture>]) -> [Art; RECENT] {
-    std::array::from_fn(|i| Art(recent.get(RECENT - 1 - i).cloned()))
+/// The covers that lie in the stack, newest first.
+pub fn stack(recent: &[Arc<Picture>]) -> Vec<Art> {
+    let covers = recent.iter().take(RECENT);
+    covers.map(|cover| Art(Some(cover.clone()))).collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -243,12 +244,14 @@ pub struct Changes {
     pub words: bool,
     /// Something still moves, so the next frame is needed too.
     pub moving: bool,
+    /// The stack should change, but not before its pictures are there.
+    pub waiting: bool,
 }
 
 pub struct Motion {
     pub turn: Turn,
     pub cover: Fade<Art>,
-    pub stack: Fade<[Art; RECENT]>,
+    pub stack: Fade<Vec<Art>>,
     pub words: Fade<Words>,
     /// Runs only while the light drifts, so freezing it never makes it jump.
     light_clock: f64,
@@ -274,7 +277,13 @@ impl Motion {
         self.light_clock
     }
 
-    pub fn step(&mut self, state: &State, now: Instant) -> Changes {
+    /// `has_stack` says whether the pictures for so many records in the stack are there.
+    pub fn step(
+        &mut self,
+        state: &State,
+        now: Instant,
+        has_stack: impl Fn(usize) -> bool,
+    ) -> Changes {
         let elapsed = self.last.map_or(0.0, |last| {
             now.saturating_duration_since(last)
                 .as_secs_f64()
@@ -289,8 +298,9 @@ impl Motion {
         self.cover.follow(&Art(state.cover.clone()), now);
         self.stack.settle(now);
         // The cover that just played reaches the stack only once it has left the stand.
-        if !self.cover.is_running() {
-            self.stack.follow(&stack(&state.recent), now);
+        let wish = stack(&state.recent);
+        if !self.cover.is_running() && has_stack(wish.len()) {
+            self.stack.follow(&wish, now);
         }
 
         // Tied to the record's speed so that light and record come to rest together.
@@ -309,6 +319,7 @@ impl Motion {
             stack: self.stack.take_changed(),
             words: self.words.take_changed(),
             moving,
+            waiting: self.stack.to != wish,
         }
     }
 }
@@ -345,9 +356,9 @@ mod tests {
 
     /// Runs at 60 frames a second and returns the last result.
     fn run(motion: &mut Motion, state: &State, from: Instant, seconds: f64) -> Changes {
-        let mut changes = motion.step(state, from);
+        let mut changes = motion.step(state, from, |_| true);
         for frame in 1..=(seconds * 60.0).round() as u32 {
-            changes = motion.step(state, after(from, f64::from(frame) / 60.0));
+            changes = motion.step(state, after(from, f64::from(frame) / 60.0), |_| true);
         }
         changes
     }
@@ -425,28 +436,27 @@ mod tests {
             ..State::default()
         };
         let mut motion = Motion::new(&state);
-        assert!(!motion.step(&state, start).moving);
+        assert!(!motion.step(&state, start, |_| true).moving);
 
         state.cover = Some(new.clone());
         state.recent = vec![old.clone()];
-        assert!(motion.step(&state, start).moving);
+        assert!(motion.step(&state, start, |_| true).moving);
         assert_eq!(motion.cover.amount(start), 0.0);
         assert!((motion.cover.amount(start + FADE / 2) - 0.5).abs() < 1e-3);
 
-        let half = motion.step(&state, start + FADE / 2);
+        let half = motion.step(&state, start + FADE / 2, |_| true);
         assert!(half.cover && !half.stack && half.moving);
 
         let end = start + FADE;
-        let handover = motion.step(&state, end);
+        let handover = motion.step(&state, end, |_| true);
         assert!(handover.cover && handover.stack && handover.moving);
         assert_eq!(motion.cover.from, Art(Some(new)));
-        assert_eq!(motion.stack.to[RECENT - 1], Art(Some(old)));
-        assert_eq!(motion.stack.to[0], Art(None));
+        assert_eq!(motion.stack.to, [Art(Some(old))]);
 
-        let done = motion.step(&state, end + FADE);
+        let done = motion.step(&state, end + FADE, |_| true);
         assert!(done.stack && !done.cover && !done.moving);
         assert_eq!(motion.stack.amount(end + FADE), 0.0);
-        let rest = motion.step(&state, end + FADE * 2);
+        let rest = motion.step(&state, end + FADE * 2, |_| true);
         assert!(!rest.stack && !rest.cover && !rest.moving);
     }
 
@@ -457,22 +467,34 @@ mod tests {
         let mut motion = Motion::new(&state);
         let (first, second, third) = (picture(), picture(), picture());
         state.cover = Some(first.clone());
-        motion.step(&state, start);
+        motion.step(&state, start, |_| true);
         state.cover = Some(second);
-        motion.step(&state, start + FADE / 3);
+        motion.step(&state, start + FADE / 3, |_| true);
         assert_eq!(motion.cover.to, Art(Some(first.clone())));
         state.cover = Some(third.clone());
-        motion.step(&state, start + FADE);
+        motion.step(&state, start + FADE, |_| true);
         assert_eq!(motion.cover.from, Art(Some(first)));
         assert_eq!(motion.cover.to, Art(Some(third)));
     }
 
     #[test]
-    fn the_newest_cover_lies_on_top() {
-        let covers: Vec<_> = (0..7).map(|_| picture()).collect();
-        let stack = stack(&covers);
-        assert_eq!(stack[4], Art(Some(covers[0].clone())));
-        assert_eq!(stack[0], Art(Some(covers[4].clone())));
+    fn the_stack_waits_for_its_pictures_and_holds_five_at_most() {
+        let start = Instant::now();
+        let mut state = State::default();
+        let mut motion = Motion::new(&state);
+        state.recent = (0..7).map(|_| picture()).collect();
+        let waiting = motion.step(&state, start, |count| count != RECENT);
+        assert!(waiting.waiting && !waiting.moving && motion.stack.to.is_empty());
+        let going = motion.step(&state, start + FADE, |_| true);
+        assert!(!going.waiting && going.moving);
+        assert_eq!(motion.stack.to, stack(&state.recent[..RECENT]));
+        // Another wish has to wait for the end of the fade.
+        state.recent.truncate(2);
+        assert!(
+            motion
+                .step(&state, start + FADE * 2 - FADE / 3, |_| true)
+                .waiting
+        );
     }
 
     #[test]
@@ -492,7 +514,7 @@ mod tests {
         // A long rest must not be mistaken for a long frame.
         let angle = motion.turn.angle();
         state.spinning = true;
-        assert!(motion.step(&state, after(paused, 500.0)).moving);
+        assert!(motion.step(&state, after(paused, 500.0), |_| true).moving);
         assert_eq!(motion.turn.angle(), angle);
     }
 
@@ -510,7 +532,7 @@ mod tests {
         assert_eq!(motion.turn.angle(), 0.0);
         assert_eq!(motion.light_clock(), 0.0);
         state.cover = Some(picture());
-        assert!(motion.step(&state, after(start, 31.0)).moving);
+        assert!(motion.step(&state, after(start, 31.0), |_| true).moving);
     }
 
     #[test]
@@ -523,12 +545,12 @@ mod tests {
         let mut motion = Motion::new(&state);
         let mut drift = Drift::new(&lights(), motion.light_clock());
         assert_eq!(drift.weights(), [1.0; 5]);
-        motion.step(&state, start);
+        motion.step(&state, start, |_| true);
         let mut redraws = 0;
         for frame in 1..=60 * 60 {
             let now = after(start, f64::from(frame) / 60.0);
             let before = drift.weights().to_vec();
-            motion.step(&state, now);
+            motion.step(&state, now, |_| true);
             let redraw = drift.refresh(motion.light_clock(), now);
             redraws += u32::from(redraw);
             for (old, new) in before.iter().zip(drift.weights()) {
@@ -543,7 +565,7 @@ mod tests {
             drift_light: false,
             ..state
         };
-        assert!(motion.step(&frozen, after(start, 60.1)).moving);
+        assert!(motion.step(&frozen, after(start, 60.1), |_| true).moving);
         let held = motion.light_clock();
         run(&mut motion, &frozen, after(start, 60.2), 5.0);
         assert_eq!(motion.light_clock(), held);
@@ -573,9 +595,9 @@ mod tests {
             ..State::default()
         };
         let mut motion = Motion::new(&state);
-        motion.step(&state, start);
+        motion.step(&state, start, |_| true);
         state.show_text = false;
-        assert!(motion.step(&state, after(start, 1.0)).words);
+        assert!(motion.step(&state, after(start, 1.0), |_| true).words);
         assert_eq!(motion.words.from.title, "Tea");
         assert_eq!(motion.words.to, Words::default());
     }

@@ -71,14 +71,10 @@ impl Covers {
     }
 
     /// `None` if it has to be uploaded first.
-    pub fn find(&self, target: &Target<'_>, art: &Art, side: u32) -> Option<wgpu::TextureView> {
+    pub fn find(&self, art: &Art, side: u32) -> Option<wgpu::TextureView> {
         let Some(picture) = &art.0 else {
             return Some(self.paper.clone());
         };
-        let (width, height) = picture.size();
-        if width.max(height) > target.device.limits().max_texture_dimension_2d {
-            return Some(self.paper.clone());
-        }
         self.shown
             .iter()
             .find(|cover| cover.side == side && Arc::ptr_eq(&cover.picture, picture))

@@ -1,6 +1,7 @@
 //! One room on the GPU. Its full picture is worked out only when something in it changes and kept
 //! in a texture; every frame copies that texture and draws the turning label over it.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use glam::DVec2;
@@ -8,15 +9,17 @@ use runout_desktop::scene::Target;
 
 use super::covers::{Covers, mipped, write_levels};
 use super::gpu::{
-    ARTS, FIRST_ART_BINDING, Pipelines, Timer, array_view, begin, extent, room_layout,
-    sampler_entry, texture, uniform_matrix, view_entry, write_layer,
+    ARTS, FIRST_ART_BINDING, Pipelines, STACK_BINDINGS, Timer, array_view, begin, extent,
+    room_layout, sampler_entry, texture, uniform_matrix, view_entry, write_layer,
 };
+use super::stack::Stack;
 use crate::Error;
 use crate::geometry::{Area, Fit, Quad, longest_edge, quad_to_square};
 use crate::layout::{Placed, place_text};
 use crate::loader::Piece;
 use crate::motion::{Art, Changes, Drift, Fade, Motion, RECENT, Words};
-use crate::room::{MOST_LAYERS, Room};
+use crate::pictures::MOST_LAYERS;
+use crate::room::Room;
 use crate::state::Look;
 use crate::text::{Style, Writer, with_edge};
 
@@ -33,6 +36,7 @@ struct Uniforms {
     turn: [f32; 4],
     text: [f32; 4],
     planes: [[[f32; 4]; 3]; PLANES],
+    stack: [f32; 4],
     stand: [f32; 4],
     ink: [f32; 4],
 }
@@ -77,6 +81,15 @@ impl Kit {
     }
 }
 
+/// What the room looks like before and after a change of the stack.
+struct Bindings {
+    from: wgpu::BindGroup,
+    to: wgpu::BindGroup,
+    /// The covers in both, and the numbers of records.
+    arts: Vec<Art>,
+    counts: [usize; 2],
+}
+
 pub struct LiveRoom {
     pub look: Look,
     drift: Drift,
@@ -90,9 +103,8 @@ pub struct LiveRoom {
     /// Longest side of a cover's texture.
     pub cover_side: u32,
     /// `None` until the covers are known.
-    bindings: Option<wgpu::BindGroup>,
-    /// The covers in `bindings`, in that order.
-    bound: Vec<Art>,
+    bindings: Option<Bindings>,
+    pub stack: Stack,
 
     style: Style,
     words: [Words; 2],
@@ -106,7 +118,6 @@ pub struct LiveRoom {
 
     screen: Area,
     cover_area: Option<Area>,
-    stack_area: Option<Area>,
     label_area: Option<Area>,
     text_area: Option<Area>,
 }
@@ -117,7 +128,7 @@ impl LiveRoom {
         target: &Target<'_>,
         kit: &Kit,
         look: Look,
-        room: &Room,
+        room: &Arc<Room>,
         fit: &Fit,
         light_clock: f64,
     ) -> Result<Self, Error> {
@@ -228,6 +239,7 @@ impl LiveRoom {
                 *plane = uniform_matrix(&matrix);
             }
         }
+        let stack = Stack::new(target, room.clone(), *fit, look.background);
         let uniforms = Uniforms {
             // Without a bulb its weight stays 0.
             bulb: room.bulb.as_ref().map_or([0.0, 0.0, 1.0, 0.0], |bulb| {
@@ -245,6 +257,9 @@ impl LiveRoom {
             turn: [1.0, 0.0, room.lights.len() as f32, 0.0],
             text: [text_x, text_y, style.width, style.height].map(|value| value as f32),
             planes,
+            stack: stack.area.as_ref().map_or([0.0; 4], |area| {
+                [area.x, area.y, area.width, area.height].map(|value| value as f32)
+            }),
             stand: {
                 let [red, green, blue] = room.stand_light.unwrap_or([1.0; 3]);
                 let cut_out = if look.background { 0.0 } else { 1.0 };
@@ -259,7 +274,6 @@ impl LiveRoom {
             .flatten()
             .map(longest_edge)
             .fold(0.0, f64::max);
-        let stack: Vec<DVec2> = recent.iter().flatten().flatten().copied().collect();
 
         Ok(Self {
             drift: Drift::new(&room.lights, light_clock),
@@ -274,7 +288,7 @@ impl LiveRoom {
                 .next_multiple_of(64)
                 .clamp(64, 1024),
             bindings: None,
-            bound: Vec::new(),
+            stack,
             style,
             words: Default::default(),
             words_texture,
@@ -284,7 +298,6 @@ impl LiveRoom {
             empty: true,
             screen: Area::full(size),
             cover_area: cover.and_then(|quad| around(&quad)),
-            stack_area: around(&stack),
             label_area: label.and_then(|quad| around(&quad)),
             // Exact, because the text texture has nothing beyond it.
             text_area: Area {
@@ -305,33 +318,42 @@ impl LiveRoom {
                 let bytes = bytemuck::cast_slice(pixels);
                 write_layer(queue, &self.layers, *layer, target.size, bytes);
             }
-            Piece::Masks(pixels) => write_layer(queue, &self.masks, 0, target.size, pixels),
+            Piece::Areas(pixels) => write_layer(queue, &self.masks, 0, target.size, pixels),
             Piece::Cutout(pixels) => write_layer(queue, &self.masks, 1, target.size, pixels),
             Piece::Picture(size, levels) => {
                 let texture = mipped(target.device, *size);
                 write_levels(queue, &texture, levels);
                 self.picture = texture.create_view(&Default::default());
             }
-            Piece::Room(..) | Piece::Done | Piece::Failed(_) => {}
+            Piece::Sleeves(_) | Piece::SleevesCutout(_) => self.stack.add(target, piece),
+            Piece::Room(..) => {}
         }
     }
 
-    /// Binds the covers to show, after uploading at most `most` of them. False if some are missing.
+    /// Binds the covers to show, after uploading at most `most` of them. False if some of them or the
+    /// pictures of the stack are missing.
     pub fn bind_covers(
         &mut self,
         target: &Target<'_>,
         kit: &mut Kit,
-        shown: &[Art],
+        motion: &Motion,
         most: usize,
     ) -> bool {
-        if self.bindings.is_some() && self.bound == shown {
+        let stacks = [&motion.stack.from, &motion.stack.to];
+        let counts = stacks.map(Vec::len);
+        let arts: Vec<Art> = [motion.cover.from.clone(), motion.cover.to.clone()]
+            .into_iter()
+            .chain(stacks.iter().flat_map(|covers| self.stack.places(covers)))
+            .collect();
+        let bound = self.bindings.as_ref();
+        if bound.is_some_and(|bound| bound.arts == arts && bound.counts == counts) {
             return true;
         }
         let mut uploads = 0;
-        let mut views = vec![self.picture.clone()];
-        for art in shown {
+        let mut views = Vec::with_capacity(arts.len());
+        for art in &arts {
             let view = loop {
-                if let Some(view) = kit.covers.find(target, art, self.cover_side) {
+                if let Some(view) = kit.covers.find(art, self.cover_side) {
                     break view;
                 }
                 if uploads == most {
@@ -342,8 +364,35 @@ impl LiveRoom {
             };
             views.push(view);
         }
-        debug_assert_eq!(views.len(), ARTS);
+        let (cover, places) = views.split_at(2);
+        let (from, to) = places.split_at(RECENT);
+        let mut groups = [None, None];
+        for ((group, places), count) in groups.iter_mut().zip([from, to]).zip(counts) {
+            let Some(stack) = self.stack.views(count, &self.layers) else {
+                return false;
+            };
+            let arts = [std::slice::from_ref(&self.picture), cover, places].concat();
+            *group = Some(self.group(target, kit, &arts, &stack));
+        }
+        if let [Some(from), Some(to)] = groups {
+            self.bindings = Some(Bindings {
+                from,
+                to,
+                arts,
+                counts,
+            });
+        }
+        true
+    }
 
+    fn group(
+        &self,
+        target: &Target<'_>,
+        kit: &Kit,
+        arts: &[wgpu::TextureView],
+        stack: &[wgpu::TextureView; 2],
+    ) -> wgpu::BindGroup {
+        debug_assert_eq!(arts.len(), ARTS);
         let layers = array_view(&self.layers);
         let masks = array_view(&self.masks);
         let mut entries = vec![
@@ -357,18 +406,14 @@ impl LiveRoom {
             sampler_entry(4, &kit.tone_sampler),
             sampler_entry(5, &kit.art_sampler),
         ];
-        entries.extend(
-            (FIRST_ART_BINDING..)
-                .zip(&views)
-                .map(|(i, view)| view_entry(i, view)),
-        );
-        self.bindings = Some(target.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let numbered = (FIRST_ART_BINDING..).zip(arts);
+        let numbered = numbered.chain(STACK_BINDINGS.into_iter().zip(stack));
+        entries.extend(numbered.map(|(i, view)| view_entry(i, view)));
+        target.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("room"),
             layout: &kit.layout,
             entries: &entries,
-        }));
-        self.bound = shown.to_vec();
-        true
+        })
     }
 
     /// Brings the kept picture up to date. A room fading in is laid over the other one as a whole,
@@ -393,12 +438,7 @@ impl LiveRoom {
         let angle = motion.turn.angle();
         self.uniforms.turn[0] = angle.cos() as f32;
         self.uniforms.turn[1] = angle.sin() as f32;
-        self.uniforms.fade = [
-            motion.cover.amount(now),
-            motion.stack.amount(now),
-            words,
-            0.0,
-        ];
+        self.uniforms.fade = [motion.cover.amount(now), 0.0, words, 0.0];
         target
             .queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
@@ -409,7 +449,7 @@ impl LiveRoom {
         } else {
             for (changed, area) in [
                 (changes.cover, self.cover_area),
-                (changes.stack, self.stack_area),
+                (changes.stack, self.stack.area),
                 (changes.words, self.text_area),
                 (fading_in, self.label_area),
             ] {
@@ -421,7 +461,8 @@ impl LiveRoom {
         }
         // The timer has room for one of these a frame.
         let timer = kit.timer.as_ref().filter(|_| !fading_in);
-        self.composite(kit, timer, encoder, &parts);
+        let new_stack = f64::from(motion.stack.amount(now));
+        self.composite(kit, timer, encoder, &parts, new_stack);
         self.empty = false;
         let pixels = |area: &Area| f64::from(area.width) * f64::from(area.height);
         Ok(Some(
@@ -429,14 +470,19 @@ impl LiveRoom {
         ))
     }
 
-    /// Redraws parts of the kept picture, text included.
+    /// Redraws parts of the kept picture, text included. `new_stack` says how far the stack has faded
+    /// to its new state.
     fn composite(
         &self,
         kit: &Kit,
         timer: Option<&Timer>,
         encoder: &mut wgpu::CommandEncoder,
         parts: &[Area],
+        new_stack: f64,
     ) {
+        let Some(bindings) = &self.bindings else {
+            return;
+        };
         let mut pass = begin(
             encoder,
             "room",
@@ -447,8 +493,16 @@ impl LiveRoom {
         for part in parts {
             pass.set_scissor_rect(part.x, part.y, part.width, part.height);
             pass.set_pipeline(&kit.pipelines.room);
-            pass.set_bind_group(0, &self.bindings, &[]);
+            pass.set_bind_group(0, &bindings.from, &[]);
             pass.draw(0..3, 0..1);
+            let changing = self.stack.area.filter(|_| new_stack > 0.0);
+            if let Some(stack) = changing.and_then(|stack| stack.overlap(part)) {
+                pass.set_scissor_rect(stack.x, stack.y, stack.width, stack.height);
+                pass.set_blend_constant(evenly(new_stack));
+                pass.set_pipeline(&kit.pipelines.room_over);
+                pass.set_bind_group(0, &bindings.to, &[]);
+                pass.draw(0..3, 0..1);
+            }
             if let Some(text) = self.text_area.and_then(|text| text.overlap(part)) {
                 pass.set_scissor_rect(text.x, text.y, text.width, text.height);
                 pass.set_pipeline(&kit.pipelines.text);
@@ -463,10 +517,10 @@ impl LiveRoom {
         pass.set_pipeline(&kit.pipelines.copy);
         pass.set_bind_group(0, &self.finished_bindings, &[]);
         pass.draw(0..3, 0..1);
-        if let Some(area) = self.label_area {
+        if let (Some(area), Some(bindings)) = (self.label_area, &self.bindings) {
             pass.set_scissor_rect(area.x, area.y, area.width, area.height);
             pass.set_pipeline(&kit.pipelines.label);
-            pass.set_bind_group(0, &self.bindings, &[]);
+            pass.set_bind_group(0, &bindings.from, &[]);
             pass.draw(0..3, 0..1);
         }
     }
@@ -474,12 +528,7 @@ impl LiveRoom {
     /// Lays the kept picture, label included, over the one already on the screen.
     pub fn present_over(&self, kit: &Kit, pass: &mut wgpu::RenderPass<'_>, amount: f64) {
         pass.set_scissor_rect(0, 0, self.screen.width, self.screen.height);
-        pass.set_blend_constant(wgpu::Color {
-            r: amount,
-            g: amount,
-            b: amount,
-            a: amount,
-        });
+        pass.set_blend_constant(evenly(amount));
         pass.set_pipeline(&kit.pipelines.fade);
         pass.set_bind_group(0, &self.finished_bindings, &[]);
         pass.draw(0..3, 0..1);
@@ -534,5 +583,15 @@ impl LiveRoom {
     pub fn use_paper_for_the_picture(&mut self, kit: &Kit) {
         self.picture = kit.covers.paper.clone();
         self.bindings = None;
+    }
+}
+
+/// For blending all channels alike.
+fn evenly(amount: f64) -> wgpu::Color {
+    wgpu::Color {
+        r: amount,
+        g: amount,
+        b: amount,
+        a: amount,
     }
 }

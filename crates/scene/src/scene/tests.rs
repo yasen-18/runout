@@ -1,6 +1,5 @@
-use std::time::Duration;
-
 use std::sync::Arc;
+use std::time::Duration;
 
 use glam::DVec2;
 
@@ -44,7 +43,17 @@ struct Stage {
 
 impl Stage {
     fn new(name: &str, size: (u32, u32), state: State) -> Self {
+        Self::in_folder(synthetic::folder(name), size, state)
+    }
+
+    /// With pictures for every number of records in the stack.
+    fn with_stack(name: &str, size: (u32, u32), state: State) -> Self {
         let folder = synthetic::folder(name);
+        folder.add_stack();
+        Self::in_folder(folder, size, state)
+    }
+
+    fn in_folder(folder: synthetic::Folder, size: (u32, u32), state: State) -> Self {
         let handle = Handle::default();
         handle.set(state);
         let screen = Offscreen::new(size).expect("GPU");
@@ -86,6 +95,25 @@ impl Stage {
             std::thread::sleep(Duration::from_millis(1));
         }
         panic!("the change never ended");
+    }
+
+    /// Draws 60 frames a second until nothing changes any more. Returns the time after the last one.
+    fn rest(&mut self, mut seconds: f64) -> f64 {
+        for _ in 0..2000 {
+            let next = self.draw(seconds);
+            seconds += 1.0 / 60.0;
+            let gpu = self.scene.stage.as_ref().expect("prepared");
+            assert!(gpu.shown.stack.in_memory().len() <= 2);
+            if next == Next::WhenWoken {
+                return seconds;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("it never came to rest");
+    }
+
+    fn stack(&self, recent: &[Arc<Picture>]) {
+        self.handle.update(|state| state.recent = recent.to_vec());
     }
 
     /// Draws until the new room starts to fade in. Returns the time of the first such frame.
@@ -175,45 +203,63 @@ fn tone(room: &Room, colour: [f32; 3]) -> [f32; 3] {
 
 #[test]
 fn the_picture_matches_a_slow_reference() {
-    let cover = [200, 90, 30, 255];
     let recent = [[20, 160, 90, 255], [120, 130, 240, 255]];
-    let state = State {
-        cover: Some(solid(cover)),
-        recent: recent.map(solid).to_vec(),
+    let mut stage = Stage::new("reference", synthetic::SIZE, reference_state(&recent));
+    // Without pictures for fewer records the lower places stay paper.
+    let places = [PAPER, PAPER, PAPER, recent[1], recent[0]];
+    matches_reference(&mut stage, &places);
+}
+
+#[test]
+fn every_number_of_records_matches_a_slow_reference() {
+    for count in 0..=6 {
+        let recent = &RECORDS[..count];
+        let name = format!("reference-{count}");
+        let mut stage = Stage::with_stack(&name, synthetic::SIZE, reference_state(recent));
+        let mut places = recent[..count.min(5)].to_vec();
+        places.reverse();
+        matches_reference(&mut stage, &places);
+    }
+}
+
+const RECORDS: [[u8; 4]; 6] = [
+    [20, 160, 90, 255],
+    [120, 130, 240, 255],
+    [200, 40, 160, 255],
+    [30, 30, 40, 255],
+    [220, 210, 60, 255],
+    [255, 255, 255, 255],
+];
+const REFERENCE_COVER: [u8; 4] = [200, 90, 30, 255];
+
+fn reference_state(recent: &[[u8; 4]]) -> State {
+    State {
+        cover: Some(solid(REFERENCE_COVER)),
+        recent: recent.iter().copied().map(solid).collect(),
         ..State::default()
-    };
-    let mut stage = Stage::new("reference", synthetic::SIZE, state);
+    }
+}
+
+/// `places` are the colours of the records in the stack, the lowest first.
+fn matches_reference(stage: &mut Stage, places: &[[u8; 4]]) {
     let gpu = stage.scene.stage.as_mut().expect("prepared");
     gpu.shown.use_paper_for_the_picture(&gpu.kit);
     stage.draw(0.0);
     let picture = stage.screen.read().expect("read back");
 
     let ink = |colour: [u8; 4]| [0, 1, 2].map(|i| linear(colour[i]) * 0.97 + 0.012);
-    let sleeves = [PAPER, PAPER, PAPER, recent[1], recent[0]].map(ink);
-    let masks = stage
-        .room
-        .read_masks(
-            &Fit::cover(synthetic::SIZE, synthetic::SIZE),
-            synthetic::SIZE,
-        )
-        .expect("masks");
     let bulb = stage.room.bulb.as_ref().expect("a bulb");
     let (bulb, radius) = (
         bulb.centre * DVec2::new(160.0, 96.0),
         bulb.radius as f32 * 96.0,
     );
     let mut worst = 0.0f32;
-    for (i, (pixel, mask)) in picture
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(masks.as_chunks::<4>().0)
-        .enumerate()
-    {
+    for (i, pixel) in picture.as_chunks::<4>().0.iter().enumerate() {
         let (x, y) = (i as u32 % 160, i as u32 / 160);
+        let mask = synthetic::mask(x, y, places.len());
         let mut light = [0.0; 3];
         for layer in 0..5 {
-            let part = rgb9e5::decode(rgb9e5::encode(synthetic::light(layer, x, y)));
+            let part = rgb9e5::decode(rgb9e5::encode(synthetic::light(layer, x, y, places.len())));
             light = [0, 1, 2].map(|c| light[c] + part[c]);
         }
         let mut print = |colour: [f32; 3], share: f32| {
@@ -222,16 +268,13 @@ fn the_picture_matches_a_slow_reference() {
         // `usual_stand_light` in loader.rs.
         let lit = [2.4, 2.7, 3.1];
         print(
-            [0, 1, 2].map(|c| ink(cover)[c] * lit[c]),
+            [0, 1, 2].map(|c| ink(REFERENCE_COVER)[c] * lit[c]),
             f32::from(mask[0]) / 255.0,
         );
-        print(ink(cover), f32::from(mask[1]) / 255.0);
+        print(ink(REFERENCE_COVER), f32::from(mask[1]) / 255.0);
         print(ink(PAPER), f32::from(mask[2]) / 255.0);
-        if let Some(packed) = mask[3].checked_sub(1) {
-            print(
-                sleeves[usize::from(packed / 40)],
-                f32::from(packed % 40 + 1) / 40.0,
-            );
+        if mask[3] > 0 {
+            print(ink(places[usize::from(mask[3] / 40 - 1)]), 1.0);
         }
         let away = (DVec2::new(f64::from(x) + 0.5, f64::from(y) + 0.5) - bulb).as_vec2() / radius;
         let d = away.length_squared();
@@ -524,7 +567,7 @@ fn without_background_only_the_things_and_their_shadow_stay() {
     let pairs = filled.as_chunks::<4>().0.iter().zip(cut.as_chunks::<4>().0);
     for (i, (filled, cut)) in (0..).zip(pairs) {
         let (x, y) = (i % synthetic::SIZE.0, i / synthetic::SIZE.0);
-        match synthetic::cutout(x, y) {
+        match synthetic::cutout(x, y, 5) {
             [255, ..] => assert_eq!(filled, cut, "{x} {y}"),
             [_, shadow, ..] => assert_eq!(*cut, [0, 0, 0, shadow], "{x} {y}"),
         }
@@ -593,6 +636,262 @@ fn a_scene_with_only_a_record_works() {
     stage.settle(1.0);
     assert_eq!(*stage.shown(), deck.simplified());
     assert_eq!(stage.quarters_of(synthetic::LABEL), "rgbk");
+}
+
+/// All of the screen except the part that may change with the stack.
+fn outside_the_stack(stage: &Stage) -> Vec<[u8; 4]> {
+    let screen = stage.screen.target().size;
+    let fit = Fit::cover(synthetic::SIZE, screen);
+    let area = stage.room.stack_on_screen(&fit, screen).expect("a stack");
+    let holds = |x: u32, y: u32| {
+        (area.x..area.x + area.width).contains(&x) && (area.y..area.y + area.height).contains(&y)
+    };
+    let picture = stage.screen.read().expect("read");
+    let pixels = (0..).zip(picture.as_chunks::<4>().0);
+    let outside = pixels.filter(|(i, _)| !holds(i % screen.0, i / screen.0));
+    outside.map(|(_, pixel)| *pixel).collect()
+}
+
+#[test]
+fn records_come_and_go_and_leave_no_trace() {
+    let records = RECORDS.map(solid);
+    // The numbers of records one after the other, and frames to draw before the next change:
+    // 0 waits for the end, 3 changes in the middle of loading or fading.
+    for (name, size, counts, frames) in [
+        ("up", synthetic::SIZE, vec![0, 1, 2, 3, 4, 5, 6], 0),
+        ("down", (240, 150), vec![5, 4, 3, 2, 1, 0], 0),
+        ("jumps", (131, 90), vec![5, 0, 3, 1, 4, 2], 0),
+        (
+            "quickly",
+            synthetic::SIZE,
+            vec![1, 2, 3, 4, 2, 0, 5, 1, 3],
+            3,
+        ),
+        ("at-once", synthetic::SIZE, vec![0, 1, 2, 3, 4], 1),
+    ] {
+        let state = State {
+            cover: Some(quarters()),
+            recent: records[..counts[0]].to_vec(),
+            ..State::default()
+        };
+        let mut stage = Stage::with_stack(name, size, state.clone());
+        let mut time = stage.rest(0.0);
+        let before = outside_the_stack(&stage);
+        for count in &counts[1..] {
+            stage.stack(&records[..*count]);
+            if frames == 0 {
+                time = stage.rest(time);
+                assert!(outside_the_stack(&stage) == before, "{name} {count}");
+            }
+            for _ in 0..frames {
+                stage.draw(time);
+                time += 1.0 / 60.0;
+            }
+        }
+        let time = stage.rest(time);
+        let last = *counts.last().expect("a number");
+        let gpu = stage.scene.stage.as_ref().expect("prepared");
+        let wanted = if last < 5 { vec![last] } else { vec![] };
+        assert_eq!(gpu.shown.stack.in_memory(), wanted, "{name}");
+        assert_eq!(stage.draw(time), Next::WhenWoken);
+
+        let state = State {
+            recent: records[..last].to_vec(),
+            ..state
+        };
+        let mut fresh = Stage::with_stack(&format!("{name}-fresh"), size, state);
+        fresh.draw(0.0);
+        assert!(
+            stage.screen.read().expect("read") == fresh.screen.read().expect("read"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_new_record_fades_in_on_top_of_the_others() {
+    let records = RECORDS.map(solid);
+    let mut state = State {
+        cover: Some(records[0].clone()),
+        recent: vec![records[1].clone()],
+        ..State::default()
+    };
+    let mut stage = Stage::with_stack("lands", synthetic::SIZE, state.clone());
+    let time = stage.rest(0.0);
+    // Corners that no higher record covers.
+    let corner = |stage: &Stage, place| stage.pixel(synthetic::recent(place), 0.06, 0.06);
+    let (lowest, desk) = (corner(&stage, 0), corner(&stage, 1));
+    let right = |stage: &Stage| stage.pixel(synthetic::recent(1), 0.97, 0.97);
+    let empty = right(&stage);
+
+    state.cover = Some(records[2].clone());
+    state.recent.insert(0, records[0].clone());
+    stage.handle.set(state);
+    let mut seen = vec![empty];
+    let mut time = time;
+    loop {
+        let next = stage.draw(time);
+        time += 1.0 / 60.0;
+        assert_eq!(corner(&stage, 0), lowest, "a record below never changes");
+        seen.push(right(&stage));
+        if next == Next::WhenWoken {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let last = right(&stage);
+    assert!(last[1] > empty[1] + 10, "{empty:?} {last:?}");
+    assert_ne!(corner(&stage, 1), desk);
+    assert!(seen.is_sorted_by(|a, b| a[1] <= b[1]), "{seen:?}");
+    let steps = seen
+        .iter()
+        .filter(|pixel| **pixel != empty && **pixel != last);
+    assert!(steps.count() > 10, "it fades");
+}
+
+#[test]
+fn damaged_or_missing_pictures_of_the_stack_are_done_without() {
+    let folder = synthetic::folder("stack-broken");
+    folder.add_stack();
+    let stack = folder.path().join("stack");
+    let light = stack.join("1/room.bin");
+    let bytes = std::fs::read(&light).expect("room.bin");
+    std::fs::write(&light, &bytes[..bytes.len() - 9]).expect("room.bin");
+    std::fs::remove_dir_all(stack.join("2")).expect("removed");
+    std::fs::copy(folder.path().join("masks.png"), stack.join("3/masks.png")).expect("copied");
+    let records = RECORDS.map(solid);
+    let mut stage = Stage::in_folder(folder, synthetic::SIZE, State::default());
+    let mut time = stage.rest(0.0);
+    for count in [1, 2, 3, 4, 1, 0] {
+        stage.stack(&records[..count]);
+        time = stage.rest(time);
+        let state = State {
+            recent: records[..count].to_vec(),
+            ..State::default()
+        };
+        let name = format!("stack-broken-{count}");
+        let whole = matches!(count, 0 | 4);
+        let mut same = if whole {
+            Stage::with_stack(&name, synthetic::SIZE, state)
+        } else {
+            Stage::new(&name, synthetic::SIZE, state)
+        };
+        same.draw(0.0);
+        let [stage, same] = [&stage, &same].map(|stage| stage.screen.read().expect("read"));
+        assert!(stage == same, "{count}");
+    }
+
+    // The same at the start.
+    let state = State {
+        recent: records[..1].to_vec(),
+        ..State::default()
+    };
+    stage.handle.set(state.clone());
+    stage.scene.motion = None;
+    stage.scene.prepare(&stage.screen.target()).expect("again");
+    stage.draw(time);
+    let mut same = Stage::new("stack-broken-start", synthetic::SIZE, state);
+    same.draw(0.0);
+    assert!(stage.screen.read().expect("read") == same.screen.read().expect("read"));
+}
+
+#[test]
+fn the_stack_changes_without_background_too() {
+    let records = RECORDS.map(solid);
+    let mut stage = Stage::with_stack("stack-cut", synthetic::SIZE, State::default());
+    let mut time = stage.rest(0.0);
+    for count in [0, 1, 3, 5, 2] {
+        stage.stack(&records[..count]);
+        stage.look(|look| look.background = true);
+        time = stage.rest(time);
+        let filled = stage.screen.read().expect("read");
+        stage.look(|look| look.background = false);
+        time = stage.rest(time);
+        let cut = stage.screen.read().expect("read");
+        let pairs = filled.as_chunks::<4>().0.iter().zip(cut.as_chunks::<4>().0);
+        for (i, (filled, cut)) in (0..).zip(pairs) {
+            let (x, y) = (i % synthetic::SIZE.0, i / synthetic::SIZE.0);
+            match synthetic::cutout(x, y, count) {
+                [255, ..] => assert_eq!(filled, cut, "{count}: {x} {y}"),
+                [_, shadow, ..] => assert_eq!(*cut, [0, 0, 0, shadow], "{count}: {x} {y}"),
+            }
+        }
+    }
+    // Smaller, and changing in between.
+    stage.look(|look| look.size = 0.7);
+    stage.stack(&records[..4]);
+    stage.rest(time);
+    let state = (*stage.handle.get()).clone();
+    let mut fresh = Stage::with_stack("stack-cut-fresh", synthetic::SIZE, state);
+    fresh.draw(0.0);
+    assert!(stage.screen.read().expect("read") == fresh.screen.read().expect("read"));
+}
+
+#[test]
+fn the_stack_can_change_while_the_room_does() {
+    let records = RECORDS.map(solid);
+    for day_has_stack in [true, false] {
+        for wait in [0, 2, 9, 40] {
+            let name = format!("stack-day-{day_has_stack}-{wait}");
+            let state = State {
+                cover: Some(quarters()),
+                recent: records[..2].to_vec(),
+                ..State::default()
+            };
+            let stage_with_day = |name: &str, state: State| {
+                let folder = synthetic::folder(name);
+                if day_has_stack {
+                    folder.add_stack();
+                    add_day(&folder);
+                    let from = folder.path().join("stack");
+                    let to = folder.assets().join("day/wide/stack");
+                    copy_folders(&from, &to);
+                } else {
+                    add_day(&folder);
+                    folder.add_stack();
+                }
+                Stage::in_folder(folder, synthetic::SIZE, state)
+            };
+            let mut stage = stage_with_day(&name, state.clone());
+            let mut time = stage.rest(0.0);
+            stage.look(|look| *look = day());
+            for count in [3, 4, 1] {
+                for _ in 0..wait {
+                    stage.draw(time);
+                    time += 1.0 / 60.0;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                stage.stack(&records[..count]);
+            }
+            time = stage.settle(time);
+            stage.rest(time);
+            assert_eq!(*stage.shown(), day());
+
+            let state = State {
+                recent: records[..1].to_vec(),
+                look: day(),
+                ..state
+            };
+            let mut fresh = stage_with_day(&format!("{name}-fresh"), state);
+            fresh.draw(0.0);
+            assert!(
+                stage.screen.read().expect("read") == fresh.screen.read().expect("read"),
+                "{name}"
+            );
+        }
+    }
+}
+
+fn copy_folders(from: &Path, to: &Path) {
+    for folder in std::fs::read_dir(from).expect("folder") {
+        let folder = folder.expect("entry").path();
+        let to = to.join(folder.file_name().expect("name"));
+        std::fs::create_dir_all(&to).expect("folder");
+        for file in std::fs::read_dir(&folder).expect("folder") {
+            let file = file.expect("entry").path();
+            std::fs::copy(&file, to.join(file.file_name().expect("name"))).expect("copied");
+        }
+    }
 }
 
 /// The user approved this picture, so nothing may change it by accident. Needs the real files, and

@@ -10,8 +10,9 @@ use std::thread::JoinHandle;
 use glam::DVec2;
 
 use crate::Error;
-use crate::geometry::{Fit, crop};
+use crate::geometry::{Area, Fit, crop};
 use crate::painting;
+use crate::pictures::Pictures;
 use crate::room::Room;
 use crate::shrink;
 use crate::state::{Look, SceneKind};
@@ -21,77 +22,125 @@ const WAITING: usize = 1;
 /// A photo in the frame is kept no larger than this.
 const LONGEST_PHOTO_SIDE: f64 = 1024.0;
 
-/// Everything is already scaled to the screen. `Room` comes first and `Done` or `Failed` last.
+/// Everything is already scaled to the screen. `Room` comes first.
 pub enum Piece {
     Room(Arc<Room>, Fit),
     Light(u32, Vec<u32>),
-    Masks(Vec<u8>),
+    /// As `Pictures::areas` gives them.
+    Areas(Vec<u8>),
     Cutout(Vec<u8>),
     /// For the frame on the wall: its size and every smaller size after it.
     Picture((u32, u32), Vec<Vec<u8>>),
+    /// Only for the area of the stack: the sleeves, as `Pictures::sleeves` gives them.
+    Sleeves(Vec<u8>),
+    /// Only for the area of the stack.
+    SleevesCutout(Vec<u8>),
+}
+
+/// What a loader sends, `Done` or `Failed` last.
+pub enum News {
+    Piece(Piece),
     Done,
     Failed(String),
 }
 
+/// A thread that reads pictures and hands them over one at a time.
 pub struct Loading {
-    pub look: Look,
-    /// `None` once nobody wants the room any more.
-    pieces: Option<Receiver<Piece>>,
+    /// `None` once nobody wants them any more.
+    news: Option<Receiver<News>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
+/// Where a job leaves its pieces and learns that it should end.
+struct Desk {
+    news: SyncSender<News>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Desk {
+    fn send(&self, piece: Piece) {
+        // Fails only if nobody wants the pieces any more, and then `stop` is set too.
+        let _ = self.news.send(News::Piece(piece));
+    }
+}
+
 impl Loading {
-    pub fn start(assets: &Path, look: Look, screen: (u32, u32)) -> Result<Self, Error> {
-        let (sender, receiver) = sync_channel(WAITING);
-        let stop = Arc::new(AtomicBool::new(false));
+    /// A whole room, with all its records in the stack.
+    pub fn room(assets: &Path, look: &Look, screen: (u32, u32)) -> Result<Self, Error> {
         let order = Order {
             folder: assets.join(look.folder()),
             look: look.clone(),
             screen,
+        };
+        Self::start("room loader", move |desk| order.fill(desk))
+    }
+
+    /// `area` of the screen with fewer records in the stack.
+    pub fn stack(pictures: Pictures, area: Area, background: bool) -> Result<Self, Error> {
+        Self::start("stack loader", move |desk| {
+            let brightness = pictures.read_lights(&area, &desk.stop, |layer, pixels| {
+                desk.send(Piece::Light(layer, pixels));
+            })?;
+            let masks = pictures.read_masks()?;
+            desk.send(Piece::Sleeves(pictures.sleeves(&masks, &brightness, &area)));
+            if !background {
+                desk.send(Piece::SleevesCutout(pictures.read_cutout(&area)?));
+            }
+            Ok(())
+        })
+    }
+
+    fn start(
+        name: &str,
+        job: impl FnOnce(&Desk) -> Result<(), Error> + Send + 'static,
+    ) -> Result<Self, Error> {
+        let (sender, receiver) = sync_channel(WAITING);
+        let stop = Arc::new(AtomicBool::new(false));
+        let desk = Desk {
+            news: sender,
             stop: stop.clone(),
         };
         let worker = std::thread::Builder::new()
-            .name("room loader".into())
+            .name(name.into())
             .spawn(move || {
-                let last = match order.fill(&sender) {
-                    Ok(()) => Piece::Done,
-                    Err(error) => Piece::Failed(error.to_string()),
+                let last = match job(&desk) {
+                    Ok(()) => News::Done,
+                    Err(error) => News::Failed(error.to_string()),
                 };
-                let _ = sender.send(last);
+                let _ = desk.news.send(last);
             })?;
         Ok(Self {
-            look,
-            pieces: Some(receiver),
+            news: Some(receiver),
             stop,
             worker: Some(worker),
         })
     }
 
     /// The next piece if it is ready.
-    pub fn try_next(&self) -> Option<Piece> {
-        match self.pieces.as_ref()?.try_recv() {
-            Ok(piece) => Some(piece),
+    pub fn try_next(&self) -> Option<News> {
+        match self.news.as_ref()?.try_recv() {
+            Ok(news) => Some(news),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => Some(Self::broken()),
         }
     }
 
     /// Waits for the next piece.
-    pub fn next(&self) -> Piece {
-        let piece = self.pieces.as_ref().and_then(|pieces| pieces.recv().ok());
-        piece.unwrap_or_else(Self::broken)
+    pub fn next(&self) -> News {
+        let news = self.news.as_ref().and_then(|news| news.recv().ok());
+        news.unwrap_or_else(Self::broken)
     }
 
-    fn broken() -> Piece {
-        Piece::Failed("the loader ended early".into())
+    fn broken() -> News {
+        News::Failed("the loader ended early".into())
     }
 
     /// Asks the thread to end, without waiting for it.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         // Ends a wait for room in the queue.
-        self.pieces = None;
+        self.news = None;
     }
 
     pub fn has_ended(&self) -> bool {
@@ -112,11 +161,10 @@ struct Order {
     folder: PathBuf,
     look: Look,
     screen: (u32, u32),
-    stop: Arc<AtomicBool>,
 }
 
 impl Order {
-    fn fill(&self, pieces: &SyncSender<Piece>) -> Result<(), Error> {
+    fn fill(&self, desk: &Desk) -> Result<(), Error> {
         let screen = self.screen;
         let mut room = Room::open(&self.folder)?;
         room.stand_light = room.stand_light.or(usual_stand_light(self.look.scene));
@@ -127,21 +175,35 @@ impl Order {
         };
         let quad = room.picture.map(|quad| fit.place_quad(&quad));
         let room = Arc::new(room);
-        pieces.send(Piece::Room(room.clone(), fit))?;
+        desk.send(Piece::Room(room.clone(), fit));
 
         if let Some([top_left, top_right, _, bottom_left]) = quad {
             let size = DVec2::new(top_left.distance(top_right), top_left.distance(bottom_left));
             let (size, levels) = self.picture(size);
-            pieces.send(Piece::Picture(size, levels))?;
+            desk.send(Piece::Picture(size, levels));
         }
-        pieces.send(Piece::Masks(room.read_masks(&fit, screen)?))?;
+        let pictures = room.pictures(&fit);
+        let whole = Area::full(screen);
+        let stack = room.stack_on_screen(&fit, screen);
         if !self.look.background {
-            pieces.send(Piece::Cutout(room.read_cutout(&fit, screen)?))?;
+            let cutout = pictures.read_cutout(&whole)?;
+            if let Some(area) = &stack {
+                let start = |y: u32| (y * screen.0 + area.x) as usize * 4;
+                let row = |y| &cutout[start(y)..][..area.width as usize * 4];
+                let part = (area.y..area.y + area.height).flat_map(row).copied();
+                desk.send(Piece::SleevesCutout(part.collect()));
+            }
+            desk.send(Piece::Cutout(cutout));
         }
-        room.read_layers(&fit, screen, &self.stop, |layer, pixels| {
-            // Fails only if nobody wants the room any more, and then `stop` is set too.
-            let _ = pieces.send(Piece::Light(layer, pixels));
-        })
+        let brightness = pictures.read_lights(&whole, &desk.stop, |layer, pixels| {
+            desk.send(Piece::Light(layer, pixels));
+        })?;
+        let masks = pictures.read_masks()?;
+        desk.send(Piece::Areas(pictures.areas(&masks, &brightness, &whole)));
+        if let Some(area) = stack {
+            desk.send(Piece::Sleeves(pictures.sleeves(&masks, &brightness, &area)));
+        }
+        Ok(())
     }
 
     /// The user's photo or our own painting, for a frame of the given size in pixels.

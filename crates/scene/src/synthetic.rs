@@ -20,6 +20,9 @@ pub fn recent(index: usize) -> [f64; 4] {
     [0.7 + shift, 0.5 + shift, 0.85 + shift, 0.75 + shift]
 }
 
+/// The part of the picture that `add_stack` makes pictures of: left, top, width, height.
+pub const STACK_AREA: [u32; 4] = [108, 44, 48, 40];
+
 /// An `assets` folder in which only the evening's wide view exists, until `add` copies it.
 pub struct Folder {
     assets: PathBuf,
@@ -38,6 +41,9 @@ impl Folder {
         for file in std::fs::read_dir(&self.room).expect("room") {
             let file = file.expect("file").path();
             let name = file.file_name().expect("name");
+            if file.is_dir() {
+                continue;
+            }
             std::fs::copy(&file, room.join(name)).expect("copied");
         }
         room
@@ -45,6 +51,19 @@ impl Folder {
 
     pub fn path(&self) -> &Path {
         &self.room
+    }
+
+    /// Pictures for fewer records in the stack.
+    pub fn add_stack(&self) {
+        let path = self.room.join("scene.json");
+        let text = std::fs::read_to_string(&path).expect("scene.json");
+        let text = text.replacen('{', &format!("{{\"stack_area\":{STACK_AREA:?},"), 1);
+        std::fs::write(&path, text).expect("scene.json");
+        for count in 0..5 {
+            let folder = self.room.join("stack").join(count.to_string());
+            std::fs::create_dir_all(&folder).expect("test folder");
+            write_pictures(&folder, STACK_AREA, count);
+        }
     }
 }
 
@@ -54,10 +73,14 @@ impl Drop for Folder {
     }
 }
 
-pub fn light(layer: usize, x: u32, y: u32) -> [f32; 3] {
+/// Where a record is missing there is only the darker desk.
+pub fn light(layer: usize, x: u32, y: u32, count: usize) -> [f32; 3] {
+    let missing = mask(x, y, count)[3] == 0 && mask(x, y, 5)[3] > 0;
     let (u, v) = (x as f32 / SIZE.0 as f32, y as f32 / SIZE.1 as f32);
     let shape = [1.0 - u, u * v, u, 0.3, 1.0 - v][layer];
-    [0.20, 0.12, 0.06].map(|tint| tint * shape + 0.002)
+    [0.20, 0.12, 0.06]
+        .map(|tint| tint * shape + 0.002)
+        .map(|value| if missing { value * 0.2 } else { value })
 }
 
 fn holds(area: [f64; 4], x: u32, y: u32) -> bool {
@@ -74,9 +97,9 @@ fn in_label(x: u32, y: u32) -> bool {
     across * across + down * down < 1.0
 }
 
-/// As in masks.png.
-pub fn mask(x: u32, y: u32) -> [u8; 4] {
-    let top = (0..5).rev().find(|i| holds(recent(*i), x, y));
+/// As in masks.png, with `count` records in the stack.
+pub fn mask(x: u32, y: u32, count: usize) -> [u8; 4] {
+    let top = (0..count).rev().find(|i| holds(recent(*i), x, y));
     let full = |inside: bool| if inside { 255 } else { 0 };
     [
         full(holds(COVER, x, y)),
@@ -86,11 +109,12 @@ pub fn mask(x: u32, y: u32) -> [u8; 4] {
     ]
 }
 
-/// As in cutout.png: the cover, the label and the stack stay, with a shadow under the label.
-pub fn cutout(x: u32, y: u32) -> [u8; 4] {
-    let [cover, label, _, stack] = mask(x, y);
+/// As in cutout.png: the cover, the label and the stack stay, with a shadow under label and stack.
+pub fn cutout(x: u32, y: u32, count: usize) -> [u8; 4] {
+    let [cover, label, _, stack] = mask(x, y, count);
     let stays = cover > 0 || label > 0 || stack > 0;
-    let below = holds([LABEL[0], LABEL[3], LABEL[2], LABEL[3] + 0.1], x, y);
+    let below = holds([LABEL[0], LABEL[3], LABEL[2], LABEL[3] + 0.1], x, y)
+        || (count > 0 && holds([0.72, 0.84, 0.93, 0.87], x, y));
     [
         if stays { 255 } else { 0 },
         if below { 128 } else { 0 },
@@ -133,6 +157,38 @@ fn corners([left, top, right, bottom]: [f64; 4]) -> String {
     format!("[[{left},{top}],[{right},{top}],[{right},{bottom}],[{left},{bottom}]]")
 }
 
+/// room.bin, masks.png and cutout.png for a part of the picture with `count` records in the stack.
+fn write_pictures(folder: &Path, [left, top, width, height]: [u32; 4], count: usize) {
+    let mut room = b"RNOUT2\0\0".to_vec();
+    for value in [width, height, LIGHTS.len() as u32] {
+        room.extend(value.to_le_bytes());
+    }
+    let save = |name: &str, pixel: &dyn Fn(u32, u32) -> [u8; 4]| {
+        let mut pixels = Vec::new();
+        for y in top..top + height {
+            for x in left..left + width {
+                let [r, g, b, a] = pixel(x, y);
+                pixels.extend([b, g, r, a]);
+            }
+        }
+        let path = folder.join(name);
+        save_png(&path, (width, height), &pixels).expect(name);
+        path
+    };
+    save("masks.png", &|x, y| mask(x, y, count));
+    save("cutout.png", &|x, y| cutout(x, y, count));
+    for layer in 0..LIGHTS.len() {
+        // The PNG's red, green, blue and alpha are the value's bytes in this order.
+        let path = save("layer.png", &|x, y| {
+            rgb9e5::encode(light(layer, x, y, count)).to_le_bytes()
+        });
+        let png = std::fs::read(&path).expect("layer");
+        room.extend((png.len() as u32).to_le_bytes());
+        room.extend(png);
+    }
+    std::fs::write(folder.join("room.bin"), room).expect("room.bin");
+}
+
 /// Writes the room to a new folder that disappears with the returned value.
 pub fn folder(name: &str) -> Folder {
     let path = std::env::temp_dir().join(format!("runout-scene-{}-{name}", std::process::id()));
@@ -145,39 +201,8 @@ pub fn folder(name: &str) -> Folder {
         std::fs::write(folder.room.join(name), bytes).expect("test file");
     };
 
-    let mut room = b"RNOUT2\0\0".to_vec();
-    for value in [SIZE.0, SIZE.1, LIGHTS.len() as u32] {
-        room.extend(value.to_le_bytes());
-    }
-    let mut masks = Vec::new();
-    let mut cutouts = Vec::new();
-    for y in 0..SIZE.1 {
-        for x in 0..SIZE.0 {
-            let [r, g, b, a] = mask(x, y);
-            masks.extend([b, g, r, a]);
-            let [r, g, b, a] = cutout(x, y);
-            cutouts.extend([b, g, r, a]);
-        }
-    }
-    for layer in 0..LIGHTS.len() {
-        let mut pixels = Vec::new();
-        for y in 0..SIZE.1 {
-            for x in 0..SIZE.0 {
-                // The PNG's red, green, blue and alpha are the value's bytes in this order.
-                let [r, g, b, a] = rgb9e5::encode(light(layer, x, y)).to_le_bytes();
-                pixels.extend([b, g, r, a]);
-            }
-        }
-        let path = folder.room.join("layer.png");
-        save_png(&path, SIZE, &pixels).expect("layer");
-        let png = std::fs::read(&path).expect("layer");
-        room.extend((png.len() as u32).to_le_bytes());
-        room.extend(png);
-    }
-    write("room.bin", &room);
     write("tone.bin", &tone_file());
-    save_png(&folder.room.join("masks.png"), SIZE, &masks).expect("masks");
-    save_png(&folder.room.join("cutout.png"), SIZE, &cutouts).expect("cutout");
+    write_pictures(&folder.room, [0, 0, SIZE.0, SIZE.1], 5);
 
     let mut quads = vec![
         format!("\"cover\":{}", corners(COVER)),
