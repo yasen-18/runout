@@ -328,9 +328,9 @@ art_face("cover", sleeve, [(x * 0.172, -0.0019, z * 0.172) for x, z in ((-1, 1),
 
 # Recent covers, index 0 at the bottom
 for i, (deg, dx, dy) in enumerate(((14, -0.012, 0.0), (-14, 0.004, 0.006), (7, -0.02, 0.012), (-7, 0.016, -0.006), (-1, -0.002, 0.002))):
-    sleeve = box(f"sleeve{i}", (0.31, 0.31, 0.0036), (0.528 + dx, -0.085 + dy, 0.002 + i * 0.0041), PAPER, 0.0005,
+    sleeve = box(f"sleeve{i}", (0.28, 0.28, 0.0036), (0.462 + dx, -0.045 + dy, 0.002 + i * 0.0041), PAPER, 0.0005,
                  (0, 0, math.radians(deg)))
-    art_face(f"recent{i}", sleeve, [(x * 0.1535, y * 0.1535, 0.002) for x, y in ((-1, 1), (1, 1), (1, -1), (-1, -1))],
+    art_face(f"recent{i}", sleeve, [(x * 0.1385, y * 0.1385, 0.002) for x, y in ((-1, 1), (1, 1), (1, -1), (-1, -1))],
              art_paper(f"recent_art{i}", f"mask{1 + i // 3}", i % 3))
 
 # Picture, with a strip of light hidden behind it
@@ -355,15 +355,28 @@ L = Vector((0.6, 0.235, 0))
 lathe("lamp_base", [(0, 0), (0.058, 0), (0.061, 0.005), (0.057, 0.013), (0.036, 0.024), (0.02, 0.042), (0.0145, 0.066),
                     (0.0175, 0.08), (0.028, 0.086), (0.028, 0.091), (0, 0.092)], L, BRONZE)
 disc("lamp_stem", 0.0125, 0.085, L + Vector((0, 0, 0.13)), BRASS, 0.001)
-GLASS = material("glass", (1.0, 0.95, 0.86), 0.12, Transmission_Weight=1.0, IOR=1.13)
+GLASS = material("glass", (1.0, 0.95, 0.86), 0.12, Transmission_Weight=1.0, IOR=1.08)
 outer = [(0.071, 0.09), (0.082, 0.1), (0.086, 0.14), (0.086, 0.2), (0.081, 0.24), (0.068, 0.272), (0.046, 0.294), (0.02, 0.304), (0.001, 0.306)]
 shade = lathe("shade", outer, L, GLASS, 360, flutes=30, depth=0.035)
 shade.visible_shadow = False
 shade.scale = (1.14, 1.14, 1.08)
 solid = shade.modifiers.new("solid", "SOLIDIFY")
 solid.thickness = 0.0022
-lathe("bulb", [(0.001, 0.17), (0.017, 0.172), (0.0265, 0.182), (0.028, 0.2), (0.028, 0.232), (0.022, 0.247), (0.001, 0.253)], L,
-      glow("bulb", (1.0, 0.66, 0.36), 5)).lightgroup = "lamp"
+# A rounded capsule, brightest where it faces the camera, so that its edge melts into the glow
+R, LOW, HIGH = 0.027, 0.197, 0.229
+arc = [math.radians(d) for d in range(0, 90, 6)]
+capsule = [(max(R * math.sin(a), 0.0005), LOW - R * math.cos(a)) for a in arc] + [(R, LOW), (R, HIGH)] \
+    + [(max(R * math.cos(a), 0.0005), HIGH + R * math.sin(a)) for a in arc[1:]] + [(0.0005, HIGH + R)]
+BULB = glow("bulb", (1.0, 0.62, 0.32), 4)
+nodes, links = BULB.node_tree.nodes, BULB.node_tree.links
+facing = nodes.new("ShaderNodeLayerWeight")
+facing.inputs["Blend"].default_value = 0.5
+soft = nodes.new("ShaderNodeMapRange")
+for name, value in (("From Min", 0.0), ("From Max", 0.95), ("To Min", 4.5), ("To Max", 0.7)):
+    soft.inputs[name].default_value = value
+links.new(facing.outputs["Facing"], soft.inputs["Value"])
+links.new(soft.outputs["Result"], next(n for n in nodes if n.type == "BSDF_PRINCIPLED").inputs["Emission Strength"])
+lathe("bulb", capsule, L, BULB).lightgroup = "lamp"
 tube("cord", [L + Vector((0.05, 0.02, 0.004)), L + Vector((0.13, 0.05, 0.003)), L + Vector((0.3, 0.03, 0.003)), L + Vector((0.6, 0.1, 0.003))], 0.0024, BLACK)
 
 
