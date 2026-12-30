@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use runout_players::spin::Spin;
 use runout_players::{Art, PlayState, Reading, SourceId, Track};
-use runout_scene::{Picture, State};
+use runout_scene::{Look, Picture, State};
 
 use crate::art::Failure;
 
@@ -57,6 +57,9 @@ pub struct Show {
     recent: Vec<Cover>,
     animations: bool,
     energy_saver: bool,
+    look: Look,
+    show_text: bool,
+    hide_cover_while_paused: bool,
 }
 
 impl Show {
@@ -72,7 +75,31 @@ impl Show {
             recent: Vec::new(),
             animations,
             energy_saver: false,
+            look: Look::default(),
+            show_text: true,
+            hide_cover_while_paused: false,
         }
+    }
+
+    pub fn set_look(&mut self, look: Look) {
+        self.look = look;
+    }
+
+    pub fn look(&self) -> &Look {
+        &self.look
+    }
+
+    pub fn set_show_text(&mut self, on: bool) {
+        self.show_text = on;
+    }
+
+    pub fn set_hide_cover_while_paused(&mut self, on: bool) {
+        self.hide_cover_while_paused = on;
+    }
+
+    /// The cover of the current track, also while the room hides it.
+    pub fn cover_on_stand(&self) -> Option<&Arc<Picture>> {
+        self.on_stand.as_ref().map(|cover| &cover.picture)
     }
 
     pub fn set_animations(&mut self, on: bool) {
@@ -158,14 +185,19 @@ impl Show {
 
     pub fn state(&self, now: Instant) -> State {
         let track = self.track.clone().unwrap_or_default();
+        let spinning = self.spin.is_spinning(now);
+        // The room fades to plain paper, as it does for a track without a cover.
+        let hidden = self.hide_cover_while_paused && !spinning;
         State {
-            spinning: self.spin.is_spinning(now),
-            cover: self.on_stand.as_ref().map(|cover| cover.picture.clone()),
+            spinning,
+            cover: self.cover_on_stand().filter(|_| !hidden).cloned(),
             recent: self.recent.iter().map(|c| c.picture.clone()).collect(),
             title: track.title,
             artist: track.artists,
             animate: self.animations,
             drift_light: !self.energy_saver,
+            look: self.look.clone(),
+            show_text: self.show_text,
         }
     }
 
@@ -323,6 +355,8 @@ pub fn looks_same(a: &State, b: &State) -> bool {
         && a.recent.iter().zip(&b.recent).all(|(a, b)| same(a, b))
         && (a.spinning, a.animate, a.drift_light) == (b.spinning, b.animate, b.drift_light)
         && (&a.title, &a.artist) == (&b.title, &b.artist)
+        && a.show_text == b.show_text
+        && a.look == b.look
 }
 
 #[cfg(test)]
@@ -646,6 +680,43 @@ mod tests {
         stage.read(&[cli("A", web("a"))]);
         assert!(looks_same(&before, &stage.state()));
         stage.show.set_energy_saver(true);
+        assert!(!looks_same(&before, &stage.state()));
+    }
+
+    #[test]
+    fn a_hidden_cover_comes_back_with_the_music() {
+        let mut stage = Stage::new();
+        let a = stage.play("A", web("a"));
+        stage.show.set_hide_cover_while_paused(true);
+        assert!(stage.shows(Some(&a), &[]));
+        stage.read(&[reading(SourceId::Spotifast, Paused, "A", web("a"))]);
+        assert!(stage.shows(Some(&a), &[]), "a short pause hides nothing");
+        stage.now = stage.show.next_change(stage.now).expect("a wait");
+        assert!(stage.shows(None, &[]));
+        assert!(
+            stage
+                .show
+                .cover_on_stand()
+                .is_some_and(|c| Arc::ptr_eq(c, &a))
+        );
+        stage.show.set_hide_cover_while_paused(false);
+        assert!(stage.shows(Some(&a), &[]));
+        stage.show.set_hide_cover_while_paused(true);
+        stage.read(&[cli("A", web("a"))]);
+        assert!(stage.shows(Some(&a), &[]));
+    }
+
+    #[test]
+    fn choices_about_the_room_are_a_reason_to_draw() {
+        let mut stage = Stage::new();
+        let before = stage.state();
+        stage.show.set_show_text(false);
+        assert!(!looks_same(&before, &stage.state()));
+        let before = stage.state();
+        stage.show.set_look(Look {
+            size: 0.8,
+            ..Look::default()
+        });
         assert!(!looks_same(&before, &stage.state()));
     }
 }

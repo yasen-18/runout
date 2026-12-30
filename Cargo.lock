@@ -472,6 +472,7 @@ dependencies = [
  "runout-players",
  "runout-scene",
  "windows",
+ "windows-numerics",
  "winresource",
 ]
 

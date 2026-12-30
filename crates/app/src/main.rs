@@ -5,11 +5,14 @@
 mod art;
 mod ask;
 mod assets;
+mod board;
 mod director;
 mod instance;
 mod log;
 mod options;
+mod settings;
 mod show;
+mod startup;
 mod stats;
 mod system;
 mod web;
@@ -24,9 +27,11 @@ use runout_desktop::session::{self, Place, Session};
 use runout_desktop::win;
 use runout_scene::{Handle, RoomScene};
 
+use board::Board;
 use director::Director;
 use instance::{Instance, NAMES, Quit};
 use options::Options;
+use startup::Startup;
 use stats::Stats;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -101,7 +106,10 @@ fn start(options: &Options, from_start_menu: bool) -> Result<(), Error> {
 
 fn run(options: &Options, instance: &Instance) -> Result<(), Error> {
     let program = std::env::current_exe()?;
-    let room = assets::find(program.parent().ok_or("the program has no folder")?)?;
+    let assets = assets::find(program.parent().ok_or("the program has no folder")?)?;
+    let path = settings::usual_path().ok_or("LOCALAPPDATA is not set")?;
+    let (store, _saver, _is_first) = settings::open(path)?;
+    let board = Board::new(store, Startup::new(&program), assets.clone());
     win::use_physical_pixels()?;
     let limit = options.seconds.map(|s| Duration::from_secs(s.into()));
     instance.watch(limit, &STOPPING, end_if_stuck)?;
@@ -116,12 +124,12 @@ fn run(options: &Options, instance: &Instance) -> Result<(), Error> {
             pause_when_covered: !options.draw_when_covered,
             log_fps: false,
         },
-        Arc::new(move |_, _| Box::new(RoomScene::new(room.clone(), for_scenes.clone()))),
+        Arc::new(move |_, _| Box::new(RoomScene::new(assets.clone(), for_scenes.clone()))),
     )?;
     let mut animations = system::animations_on();
-    let spotifast = options.spotifast.clone();
+    let spotifast = options.spotifast.clone().or(board.store.get().spotifast);
     // Dropped before the session, so that nothing wakes a renderer that is closing.
-    let director = Director::start(spotifast, animations, handle, session.waker())?;
+    let director = Director::start(board, spotifast, animations, handle, session.waker())?;
 
     let mut stats = options.stats.then(Stats::new);
     while !STOPPING.load(Ordering::Acquire) {

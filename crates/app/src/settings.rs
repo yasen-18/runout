@@ -1,0 +1,474 @@
+//! What the user has chosen, kept in `settings.json`.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use runout_players::Choice;
+use runout_scene::{Framing, SceneKind};
+use windows::Data::Json::{JsonObject, JsonValue, JsonValueType};
+use windows::core::HSTRING;
+
+use crate::log;
+
+/// Dragging the size slider makes many changes; only the last one is worth writing.
+const QUIET_BEFORE_SAVING: Duration = Duration::from_millis(500);
+
+pub const SMALLEST: f32 = 0.5;
+pub const LARGEST: f32 = 1.5;
+
+/// The players the user can choose between.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Player {
+    #[default]
+    Automatic,
+    Spotifast,
+    WindowsMedia,
+}
+
+impl From<Player> for Choice {
+    fn from(player: Player) -> Self {
+        match player {
+            Player::Automatic => Choice::Auto,
+            Player::Spotifast => Choice::Spotifast,
+            Player::WindowsMedia => Choice::MediaSessions,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub scene: SceneKind,
+    pub framing: Framing,
+    pub background: bool,
+    /// `SMALLEST` to `LARGEST`. Used only without background.
+    pub size: f32,
+    pub show_text: bool,
+    pub hide_cover_while_paused: bool,
+    pub photo: Option<PathBuf>,
+    pub player: Player,
+    /// Only in the file: Spotifast is normally found by itself.
+    pub spotifast: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            scene: SceneKind::default(),
+            framing: Framing::default(),
+            background: true,
+            size: 1.0,
+            show_text: true,
+            hide_cover_while_paused: false,
+            photo: None,
+            player: Player::default(),
+            spotifast: None,
+        }
+    }
+}
+
+// The words in the file. They must stay readable by later versions.
+const SCENES: [(&str, SceneKind); 3] = [
+    ("day", SceneKind::Day),
+    ("evening", SceneKind::Evening),
+    ("turntable", SceneKind::Turntable),
+];
+const FRAMINGS: [(&str, Framing); 3] = [
+    ("wide", Framing::Wide),
+    ("mid", Framing::Mid),
+    ("close", Framing::Close),
+];
+const PLAYERS: [(&str, Player); 3] = [
+    ("automatic", Player::Automatic),
+    ("spotifast", Player::Spotifast),
+    ("windows-media", Player::WindowsMedia),
+];
+
+fn value_of<T: Copy>(words: &[(&str, T)], word: &str) -> Option<T> {
+    let known = words.iter().find(|(known, _)| *known == word)?;
+    Some(known.1)
+}
+
+fn word_for<T: PartialEq>(words: &[(&'static str, T)], value: &T) -> &'static str {
+    let known = words.iter().find(|(_, known)| known == value);
+    known.map_or("", |(word, _)| word)
+}
+
+/// The fields of the file. Each is `None` if it is missing or of another type.
+struct Fields(JsonObject);
+
+impl Fields {
+    fn get(&self, name: &str, kind: JsonValueType) -> Option<JsonValue> {
+        let value = self.0.GetNamedValue(&HSTRING::from(name)).ok()?;
+        (value.ValueType() == Ok(kind)).then_some(value)
+    }
+
+    fn text(&self, name: &str) -> Option<String> {
+        let value = self.get(name, JsonValueType::String)?;
+        Some(value.GetString().ok()?.to_string_lossy())
+    }
+
+    fn number(&self, name: &str) -> Option<f64> {
+        self.get(name, JsonValueType::Number)?.GetNumber().ok()
+    }
+
+    fn truth(&self, name: &str) -> Option<bool> {
+        self.get(name, JsonValueType::Boolean)?.GetBoolean().ok()
+    }
+
+    fn path(&self, name: &str) -> Option<PathBuf> {
+        let path = PathBuf::from(self.text(name)?);
+        path.is_absolute().then_some(path)
+    }
+}
+
+fn text_json(text: &str) -> windows::core::Result<JsonValue> {
+    JsonValue::CreateStringValue(&HSTRING::from(text))
+}
+
+fn path_json(path: Option<&PathBuf>) -> windows::core::Result<JsonValue> {
+    match path.and_then(|path| path.to_str()) {
+        Some(path) => text_json(path),
+        None => JsonValue::CreateNullValue(),
+    }
+}
+
+impl Settings {
+    /// Whatever cannot be used is replaced by the usual setting, each on its own.
+    pub fn from_json(text: &str) -> Self {
+        // Editors may put a mark in front of the text.
+        let text = text.trim_start_matches('\u{feff}');
+        let usual = Self::default();
+        let Ok(fields) = JsonObject::Parse(&HSTRING::from(text)).map(Fields) else {
+            return usual;
+        };
+        let word = |name| fields.text(name).unwrap_or_default();
+        let truth = |name, usual| fields.truth(name).unwrap_or(usual);
+        let size = fields.number("size").map(|size| size as f32);
+        Self {
+            scene: value_of(&SCENES, &word("scene")).unwrap_or(usual.scene),
+            framing: value_of(&FRAMINGS, &word("framing")).unwrap_or(usual.framing),
+            background: truth("background", usual.background),
+            size: size
+                .filter(|size| (SMALLEST..=LARGEST).contains(size))
+                .unwrap_or(usual.size),
+            show_text: truth("show_text", usual.show_text),
+            hide_cover_while_paused: truth(
+                "hide_cover_while_paused",
+                usual.hide_cover_while_paused,
+            ),
+            photo: fields.path("photo"),
+            player: value_of(&PLAYERS, &word("player")).unwrap_or(usual.player),
+            spotifast: fields.path("spotifast"),
+        }
+    }
+
+    pub fn to_json(&self) -> windows::core::Result<String> {
+        let truth = JsonValue::CreateBooleanValue;
+        // Whole percents, as in the window. A plain f32 would be written with stray digits.
+        let size = f64::from((self.size * 100.0).round()) / 100.0;
+        let fields = [
+            ("scene", text_json(word_for(&SCENES, &self.scene))?),
+            ("framing", text_json(word_for(&FRAMINGS, &self.framing))?),
+            ("background", truth(self.background)?),
+            ("size", JsonValue::CreateNumberValue(size)?),
+            ("show_text", truth(self.show_text)?),
+            (
+                "hide_cover_while_paused",
+                truth(self.hide_cover_while_paused)?,
+            ),
+            ("photo", path_json(self.photo.as_ref())?),
+            ("player", text_json(word_for(&PLAYERS, &self.player))?),
+            ("spotifast", path_json(self.spotifast.as_ref())?),
+        ];
+        let mut lines = Vec::new();
+        for (name, value) in fields {
+            lines.push(format!("  \"{name}\": {}", value.Stringify()?));
+        }
+        Ok(format!("{{\n{}\n}}\n", lines.join(",\n")))
+    }
+}
+
+/// `%LOCALAPPDATA%\Runout\settings.json`
+pub fn usual_path() -> Option<PathBuf> {
+    let folder = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(folder).join("Runout").join("settings.json"))
+}
+
+type Listener = Box<dyn Fn() + Send>;
+
+struct Shared {
+    settings: Mutex<Settings>,
+    listeners: Mutex<Vec<Listener>>,
+    changed: mpsc::Sender<Request>,
+}
+
+enum Request {
+    Save,
+    Finish,
+}
+
+/// The settings, shared by all threads.
+#[derive(Clone)]
+pub struct Store(Arc<Shared>);
+
+impl Store {
+    /// Settings that are not kept in a file.
+    pub fn unsaved(settings: Settings) -> Self {
+        Self::new(settings, mpsc::channel().0)
+    }
+
+    fn new(settings: Settings, changed: mpsc::Sender<Request>) -> Self {
+        Self(Arc::new(Shared {
+            settings: Mutex::new(settings),
+            listeners: Mutex::default(),
+            changed,
+        }))
+    }
+
+    pub fn get(&self) -> Settings {
+        lock(&self.0.settings).clone()
+    }
+
+    /// Tells the listeners and saves, unless `change` leaves everything as it was.
+    pub fn change(&self, change: impl FnOnce(&mut Settings)) {
+        {
+            let mut settings = lock(&self.0.settings);
+            let before = settings.clone();
+            change(&mut settings);
+            if *settings == before {
+                return;
+            }
+        }
+        let _ = self.0.changed.send(Request::Save);
+        for listener in &*lock(&self.0.listeners) {
+            listener();
+        }
+    }
+
+    /// `listener` runs after every change, on the thread that made it, so it must be quick. It
+    /// must not change settings itself.
+    pub fn listen(&self, listener: impl Fn() + Send + 'static) {
+        lock(&self.0.listeners).push(Box::new(listener));
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Writes the settings a moment after the last change, and when dropped.
+pub struct Saver {
+    changed: mpsc::Sender<Request>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Reads the settings. Also says whether there were none yet; then the file is made.
+pub fn open(path: PathBuf) -> io::Result<(Store, Saver, bool)> {
+    let read = fs::read(&path);
+    let is_first = matches!(&read, Err(error) if error.kind() == io::ErrorKind::NotFound);
+    let settings = match read {
+        Ok(bytes) => Settings::from_json(&String::from_utf8_lossy(&bytes)),
+        Err(error) => {
+            if !is_first {
+                log::write(&format!("cannot read the settings: {:?}", error.kind()));
+            }
+            Settings::default()
+        }
+    };
+    let (changed, requests) = mpsc::channel();
+    let store = Store::new(settings, changed.clone());
+    if is_first {
+        let _ = changed.send(Request::Save);
+    }
+    let settings = store.clone();
+    let thread = std::thread::Builder::new()
+        .name("saver".into())
+        .spawn(move || save_changes(&path, &settings, &requests))?;
+    let saver = Saver {
+        changed,
+        thread: Some(thread),
+    };
+    Ok((store, saver, is_first))
+}
+
+impl Drop for Saver {
+    fn drop(&mut self) {
+        let _ = self.changed.send(Request::Finish);
+        if let Some(thread) = self.thread.take() {
+            // A panic has already been logged.
+            let _ = thread.join();
+        }
+    }
+}
+
+fn save_changes(path: &Path, store: &Store, requests: &mpsc::Receiver<Request>) {
+    while let Ok(Request::Save) = requests.recv() {
+        let ended = loop {
+            match requests.recv_timeout(QUIET_BEFORE_SAVING) {
+                Ok(Request::Save) => {}
+                Err(RecvTimeoutError::Timeout) => break false,
+                Ok(Request::Finish) | Err(RecvTimeoutError::Disconnected) => break true,
+            }
+        };
+        let written = store
+            .get()
+            .to_json()
+            .map_err(io::Error::from)
+            .and_then(|text| write(path, &text));
+        if let Err(error) = written {
+            log::write(&format!("cannot save the settings: {:?}", error.kind()));
+        }
+        if ended {
+            return;
+        }
+    }
+}
+
+/// Readers find the old file or the new one, never half of it.
+fn write(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let new = path.with_extension("json.new");
+    let mut file = fs::File::create(&new)?;
+    io::Write::write_all(&mut file, text.as_bytes())?;
+    // Otherwise a power cut could leave the new name on an empty file.
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&new, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn unusual() -> Settings {
+        Settings {
+            scene: SceneKind::Turntable,
+            framing: Framing::Close,
+            background: false,
+            size: 0.85,
+            show_text: false,
+            hide_cover_while_paused: true,
+            photo: Some("C:\\Pictures\\Ёлка 1.jpg".into()),
+            player: Player::WindowsMedia,
+            spotifast: Some("D:\\spotifast.exe".into()),
+        }
+    }
+
+    fn json(settings: &Settings) -> String {
+        settings.to_json().expect("text")
+    }
+
+    #[test]
+    fn everything_survives_the_file() {
+        for settings in [Settings::default(), unusual()] {
+            assert_eq!(Settings::from_json(&json(&settings)), settings);
+        }
+        for (_, scene) in SCENES {
+            for (_, framing) in FRAMINGS {
+                for (_, player) in PLAYERS {
+                    let settings = Settings {
+                        scene,
+                        framing,
+                        player,
+                        ..unusual()
+                    };
+                    assert_eq!(Settings::from_json(&json(&settings)), settings);
+                }
+            }
+        }
+    }
+
+    /// Puts `value` in the place of one field's value.
+    fn with(lines: &str, name: &str, value: &str) -> String {
+        let start = format!("  \"{name}\": ");
+        let changed = lines.lines().map(|line| match line.strip_prefix(&start) {
+            Some(rest) => {
+                let comma = if rest.ends_with(',') { "," } else { "" };
+                format!("{start}{value}{comma}")
+            }
+            None => line.to_string(),
+        });
+        changed.collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn each_bad_value_falls_back_alone() {
+        let usual = Settings::default();
+        let cases: [(&str, fn(&mut Settings, &Settings)); 9] = [
+            ("scene", |to, from| to.scene = from.scene),
+            ("framing", |to, from| to.framing = from.framing),
+            ("background", |to, from| to.background = from.background),
+            ("size", |to, from| to.size = from.size),
+            ("show_text", |to, from| to.show_text = from.show_text),
+            ("hide_cover_while_paused", |to, from| {
+                to.hide_cover_while_paused = from.hide_cover_while_paused;
+            }),
+            ("photo", |to, from| to.photo.clone_from(&from.photo)),
+            ("player", |to, from| to.player = from.player),
+            ("spotifast", |to, from| {
+                to.spotifast.clone_from(&from.spotifast);
+            }),
+        ];
+        for (name, reset) in cases {
+            let mut expected = unusual();
+            reset(&mut expected, &usual);
+            for bad in ["null", "\"nonsense\"", "-7", "1e300", "[{}]", "{}"] {
+                let text = with(&json(&unusual()), name, bad);
+                assert!(text.contains(bad), "{name} is not in the file");
+                assert_eq!(Settings::from_json(&text), expected, "{name}: {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_gives_the_usual_settings() {
+        let whole = json(&unusual());
+        for text in ["", "[]", "null", "\0\0\0", &whole[..whole.len() / 2]] {
+            assert_eq!(Settings::from_json(text), Settings::default(), "{text}");
+        }
+        assert_eq!(Settings::from_json(&format!("\u{feff}{whole}")), unusual());
+        // From a later version.
+        let more = whole.replacen('{', "{\"lyrics\": true,", 1);
+        assert_eq!(Settings::from_json(&more), unusual());
+    }
+
+    #[test]
+    fn changes_are_told_at_once_and_saved_soon() {
+        let folder = std::env::temp_dir().join(format!("runout-{}-settings", std::process::id()));
+        let path = folder.join("settings.json");
+        let on_disk = || fs::read_to_string(&path).map(|text| Settings::from_json(&text));
+
+        let (store, saver, is_first) = open(path.clone()).expect("opened");
+        assert!(is_first);
+        let told = Arc::new(AtomicU32::new(0));
+        let counter = told.clone();
+        store.listen(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        store.change(|settings| settings.size = 0.7);
+        store.change(|settings| settings.size = 0.7);
+        assert_eq!(told.load(Ordering::SeqCst), 1);
+        assert!(on_disk().is_err(), "written too early");
+        std::thread::sleep(QUIET_BEFORE_SAVING * 2);
+        assert_eq!(on_disk().expect("saved").size, 0.7);
+        // The last change is not lost when the program ends right after it.
+        store.change(|settings| *settings = unusual());
+        drop(saver);
+        assert_eq!(on_disk().expect("saved"), unusual());
+        assert!(!folder.join("settings.json.new").exists());
+
+        let (store, _saver, is_first) = open(path.clone()).expect("opened");
+        assert!(!is_first);
+        assert_eq!(store.get(), unusual());
+        drop(_saver);
+        fs::remove_dir_all(&folder).expect("removed");
+    }
+}

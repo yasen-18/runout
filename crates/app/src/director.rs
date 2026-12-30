@@ -1,7 +1,7 @@
 //! The thread between the players and the room. It sleeps until something happens and wakes the
 //! renderer only when the picture should change.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
@@ -11,16 +11,22 @@ use runout_desktop::Waker;
 use runout_players::smtc::{AppFilter, SmtcSource};
 use runout_players::spotifast::SpotifastSource;
 use runout_players::{Art, Choice, Event, PlayerSource, Players, Reading, SourceId};
-use runout_scene::{Handle, Picture};
+use runout_scene::{Handle, Look, Picture};
 
 use crate::art::{Failure, Loader};
+use crate::assets;
+use crate::board::{Board, Playing, player_name};
 use crate::log;
+use crate::settings::Settings;
 use crate::show::{Show, looks_same};
 use crate::system;
 
 pub enum Message {
     Player(Event),
     Cover(Art, Result<Arc<Picture>, Failure>),
+    Photo(Art, Result<Arc<Picture>, Failure>),
+    /// The user changed something.
+    Settings,
     Animations(bool),
     EnergySaver(bool),
     Stop,
@@ -34,6 +40,7 @@ pub struct Director {
 impl Director {
     /// `animations` is the setting now; report later changes with `set_animations`.
     pub fn start(
+        board: Arc<Board>,
         spotifast: Option<PathBuf>,
         animations: bool,
         room: Handle,
@@ -41,12 +48,16 @@ impl Director {
     ) -> std::io::Result<Self> {
         let (messages, inbox) = mpsc::channel();
         let sender = messages.clone();
+        board.store.listen(move || {
+            let _ = sender.send(Message::Settings);
+        });
+        let sender = messages.clone();
         let thread = std::thread::Builder::new()
             .name("director".into())
             .spawn(move || {
                 let players = start_players(spotifast, &sender);
                 let wake = Box::new(move || waker.wake());
-                Worker::new(players, animations, sender, room, wake).run(&inbox);
+                Worker::new(board, players, animations, sender, room, wake).run(&inbox);
             })?;
 
         let sender = messages.clone();
@@ -103,9 +114,14 @@ fn start_players(spotifast: Option<PathBuf>, messages: &mpsc::Sender<Message>) -
 }
 
 struct Worker {
+    board: Arc<Board>,
+    /// What the user had chosen when last looked at.
+    settings: Settings,
     players: Players,
     show: Show,
     loader: Loader,
+    photo_loader: Loader,
+    photo_failed: bool,
     messages: mpsc::Sender<Message>,
     room: Handle,
     wake: Box<dyn Fn()>,
@@ -117,6 +133,7 @@ struct Worker {
 
 impl Worker {
     fn new(
+        board: Arc<Board>,
         players: Players,
         animations: bool,
         messages: mpsc::Sender<Message>,
@@ -124,9 +141,13 @@ impl Worker {
         wake: Box<dyn Fn()>,
     ) -> Self {
         Self {
+            board,
+            settings: Settings::default(),
             players,
             show: Show::new(Instant::now(), animations),
             loader: Loader::default(),
+            photo_loader: Loader::default(),
+            photo_failed: false,
             messages,
             room,
             wake,
@@ -137,6 +158,7 @@ impl Worker {
     }
 
     fn run(mut self, inbox: &mpsc::Receiver<Message>) {
+        self.follow_settings();
         let mut shown = self.show.state(Instant::now());
         self.room.set(shown.clone());
         loop {
@@ -157,6 +179,13 @@ impl Worker {
                 self.room.set(shown.clone());
                 (self.wake)();
             }
+            self.board.set_playing(Playing {
+                source: self.source.as_ref().map(player_name),
+                title: shown.title.clone(),
+                artist: shown.artist.clone(),
+                cover: self.show.cover_on_stand().cloned(),
+                photo_failed: self.photo_failed,
+            });
 
             let message = match self.show.next_change(now) {
                 Some(at) => inbox.recv_timeout(at.saturating_duration_since(Instant::now())),
@@ -173,16 +202,7 @@ impl Worker {
     fn take(&mut self, message: Message) {
         let now = Instant::now();
         match message {
-            Message::Player(Event::Updated) => {
-                self.players.refresh();
-                let current = self.players.current();
-                self.show.read(current, self.players.readings(), now);
-                let source = current.map(|reading: &Reading| &reading.source);
-                if source != self.source.as_ref() {
-                    self.source = source.cloned();
-                    log::write(&format!("player: {}", name(self.source.as_ref())));
-                }
-            }
+            Message::Player(Event::Updated) => self.read_players(now),
             // Problems with it are also reported as one.
             Message::Player(Event::CliCall { .. }) => {}
             Message::Player(Event::Problem(problem)) => {
@@ -207,6 +227,8 @@ impl Worker {
                 }
                 self.show.loaded(&art, result, now);
             }
+            Message::Photo(art, result) => self.hang_photo(&art, result),
+            Message::Settings => self.follow_settings(),
             Message::Animations(on) => {
                 log::write(&format!("animation effects: {on}"));
                 self.show.set_animations(on);
@@ -222,11 +244,106 @@ impl Worker {
         }
     }
 
+    fn read_players(&mut self, now: Instant) {
+        self.players.refresh();
+        let current = self.players.current();
+        self.show.read(current, self.players.readings(), now);
+        let source = current.map(|reading: &Reading| &reading.source);
+        if source != self.source.as_ref() {
+            self.source = source.cloned();
+            log::write(&format!("player: {}", name(self.source.as_ref())));
+        }
+    }
+
+    fn follow_settings(&mut self) {
+        let new = self.board.store.get();
+        let old = std::mem::replace(&mut self.settings, new.clone());
+        if new.player != old.player {
+            self.players.set_choice(new.player.into());
+            self.read_players(Instant::now());
+        }
+        self.show.set_show_text(new.show_text);
+        self.show
+            .set_hide_cover_while_paused(new.hide_cover_while_paused);
+        let choices = |s: &Settings| (s.scene, s.framing, s.background, s.size);
+        if choices(&new) != choices(&old) {
+            let photo = self.show.look().photo.clone();
+            let wanted = Look {
+                scene: new.scene,
+                framing: new.framing,
+                background: new.background,
+                size: new.size,
+                photo,
+            };
+            self.show.set_look(available(&self.board.assets, wanted));
+        }
+        if new.photo != old.photo {
+            self.photo_failed = false;
+            match new.photo {
+                // The old one hangs until the new one is there.
+                Some(photo) => self.load_photo(photo),
+                None => self.set_photo(None),
+            }
+        }
+    }
+
+    fn load_photo(&mut self, photo: PathBuf) {
+        let messages = self.messages.clone();
+        self.photo_loader
+            .load(Art::LocalFile(photo), move |art, result| {
+                let _ = messages.send(Message::Photo(art, result));
+            });
+    }
+
+    fn hang_photo(&mut self, art: &Art, result: Result<Arc<Picture>, Failure>) {
+        let is_wanted =
+            matches!(art, Art::LocalFile(path) if Some(path) == self.settings.photo.as_ref());
+        if !is_wanted {
+            return;
+        }
+        match result {
+            Ok(picture) => self.set_photo(Some(picture)),
+            Err(Failure::Permanent(why) | Failure::Temporary(why)) => {
+                log::write(&format!("photo: {why}"));
+                self.photo_failed = true;
+                self.set_photo(None);
+            }
+        }
+    }
+
+    fn set_photo(&mut self, photo: Option<Arc<Picture>>) {
+        let look = self.show.look().clone();
+        self.show.set_look(Look { photo, ..look });
+    }
+
     fn load(&mut self, art: Art) {
         let messages = self.messages.clone();
         self.loader.load(art, move |art, result| {
             let _ = messages.send(Message::Cover(art, result));
         });
+    }
+}
+
+/// The nearest look whose files are there. A room that cannot be opened would leave the desktop
+/// empty.
+fn available(assets: &Path, wanted: Look) -> Look {
+    let usual = Look::default();
+    let same_scene = Look {
+        framing: usual.framing,
+        ..wanted.clone()
+    };
+    let same_choices = Look {
+        scene: usual.scene,
+        ..same_scene.clone()
+    };
+    if assets::has(assets, &wanted) {
+        return wanted;
+    }
+    log::write(&format!("no files for {}", wanted.folder().display()));
+    if assets::has(assets, &same_scene) {
+        same_scene
+    } else {
+        same_choices
     }
 }
 
@@ -250,8 +367,10 @@ fn origin(art: &Art) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::{Player, Store};
+    use crate::startup::Startup;
     use runout_players::{PlayState, Snapshot, Track};
-    use runout_scene::State;
+    use runout_scene::{Framing, SceneKind, State};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
@@ -273,6 +392,7 @@ mod tests {
         wakes: Arc<AtomicU32>,
         messages: mpsc::Sender<Message>,
         thread: JoinHandle<()>,
+        board: Arc<Board>,
     }
 
     impl Stage {
@@ -282,12 +402,23 @@ mod tests {
             let (messages, inbox) = mpsc::channel();
             let player = Scripted(script.clone());
             let (sender, handle, counter) = (messages.clone(), room.clone(), wakes.clone());
+            let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+            let board = Board::new(
+                Store::unsaved(Settings::default()),
+                Startup::new(Path::new("")),
+                assets,
+            );
+            let listener = messages.clone();
+            board.store.listen(move || {
+                let _ = listener.send(Message::Settings);
+            });
+            let for_worker = board.clone();
             let thread = std::thread::spawn(move || {
                 let players = Players::new(vec![Box::new(player)], Choice::Auto);
                 let wake = Box::new(move || {
                     counter.fetch_add(1, Ordering::SeqCst);
                 });
-                Worker::new(players, true, sender, handle, wake).run(&inbox);
+                Worker::new(for_worker, players, true, sender, handle, wake).run(&inbox);
             });
             Self {
                 script,
@@ -295,7 +426,13 @@ mod tests {
                 wakes,
                 messages,
                 thread,
+                board,
             }
+        }
+
+        fn stop(self) {
+            self.messages.send(Message::Stop).expect("sent");
+            self.thread.join().expect("worker");
         }
 
         fn say(&self, readings: Vec<Reading>) {
@@ -403,7 +540,86 @@ mod tests {
         stage.wait_for(|state| !state.animate);
         assert_eq!(stage.wakes(), wakes + 3);
 
-        stage.messages.send(Message::Stop).expect("sent");
-        stage.thread.join().expect("worker");
+        stage.stop();
+    }
+
+    #[test]
+    fn choices_reach_the_room_and_the_window() {
+        let stage = Stage::new();
+        let art = cover(30);
+        stage.say(reading("One", PlayState::Playing, &art));
+        stage.wait_for(|state| state.cover.is_some());
+        let playing = stage.board.playing();
+        assert_eq!(playing.source.as_deref(), Some("Player"));
+        assert!(playing.title == "One" && playing.cover.is_some());
+
+        let store = &stage.board.store;
+        store.change(|settings| settings.show_text = false);
+        stage.wait_for(|state| !state.show_text);
+        store.change(|settings| (settings.background, settings.size) = (false, 0.8));
+        stage.wait_for(|state| !state.look.background && state.look.size == 0.8);
+
+        // The only reading is from a media session, so this choice shows nothing.
+        store.change(|settings| settings.player = Player::Spotifast);
+        stage.wait_for(|state| !state.spinning && state.cover.is_some());
+        assert_eq!(stage.board.playing().source, None);
+        store.change(|settings| settings.hide_cover_while_paused = true);
+        stage.wait_for(|state| state.cover.is_none());
+        assert!(stage.board.playing().cover.is_some());
+        store.change(|settings| settings.player = Player::WindowsMedia);
+        stage.wait_for(|state| state.cover.is_some());
+        stage.stop();
+    }
+
+    #[test]
+    fn a_photo_is_hung_and_taken_down() {
+        let stage = Stage::new();
+        let name = format!("runout-{}-photo.png", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        runout_scene::image::save_png(&path, (2, 1), &[9; 8]).expect("written");
+        let hang = |photo: Option<&Path>| {
+            let photo = photo.map(Path::to_path_buf);
+            stage.board.store.change(|settings| settings.photo = photo);
+        };
+        hang(Some(&path));
+        let state = stage.wait_for(|state| state.look.photo.is_some());
+        assert_eq!(state.look.photo.as_ref().map(|p| p.size()), Some((2, 1)));
+        std::fs::remove_file(&path).expect("removed");
+
+        hang(Some(Path::new("C:\\no such folder\\photo.png")));
+        stage.wait_for(|state| state.look.photo.is_none());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !stage.board.playing().photo_failed {
+            assert!(Instant::now() < deadline, "the problem was not told");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        hang(None);
+        stage.stop();
+    }
+
+    #[test]
+    fn a_view_without_files_gives_way_to_one_that_has_them() {
+        let folder = std::env::temp_dir().join(format!("runout-{}-views", std::process::id()));
+        for view in ["evening/wide", "day/wide"] {
+            let view = folder.join(view);
+            std::fs::create_dir_all(&view).expect("a folder");
+            for file in ["scene.json", "room.bin", "masks.png", "tone.bin"] {
+                std::fs::write(view.join(file), "x").expect("a file");
+            }
+        }
+        let look = |scene, framing| Look {
+            scene,
+            framing,
+            size: 0.7,
+            ..Look::default()
+        };
+        let chosen = |scene, framing| available(&folder, look(scene, framing));
+        let (wide, close) = (Framing::Wide, Framing::Close);
+        assert_eq!(chosen(SceneKind::Day, close), look(SceneKind::Day, wide));
+        assert_eq!(
+            chosen(SceneKind::Turntable, close),
+            look(SceneKind::Evening, wide)
+        );
+        std::fs::remove_dir_all(&folder).expect("removed");
     }
 }

@@ -8,10 +8,14 @@ publish.workspace = true
 runout-desktop = { path = "../desktop" }
 runout-players = { path = "../players" }
 runout-scene = { path = "../scene" }
-# Extra features: web requests, Ctrl+C, and creating named events.
+# Extra features: settings.json, web requests, Ctrl+C, creating named events, start with Windows, and
+# the settings window with its drawing, buttons and pictures of itself.
 windows = { workspace = true, features = [
-  "Win32_Networking_WinHttp", "Win32_Security", "Win32_System_Console", "Win32_System_SystemServices",
+  "Data_Json", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Imaging", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Storage_Xps", "Win32_System_Console",
+  "Win32_System_Registry", "Win32_System_SystemServices", "Win32_UI_Controls", "Win32_UI_Shell_Common",
 ] }
+windows-numerics = "0.3"
 
 [build-dependencies]
 winresource = { version = "0.1.34", default-features = false }

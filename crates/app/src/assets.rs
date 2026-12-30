@@ -2,10 +2,13 @@
 
 use std::path::{Path, PathBuf};
 
-const ROOM: &str = "assets/evening/wide";
+use runout_scene::Look;
+
+const ASSETS: &str = "assets";
 const FILES: [&str; 4] = ["scene.json", "room.bin", "masks.png", "tone.bin"];
 
-/// The room's folder, given the folder the program is in.
+/// The `assets` folder, given the folder the program is in. It has to hold the room that is shown
+/// when nothing else can be.
 pub fn find(program: &Path) -> Result<PathBuf, String> {
     let workspace = program
         .ancestors()
@@ -13,13 +16,11 @@ pub fn find(program: &Path) -> Result<PathBuf, String> {
         .find(|folder| folder.join("Cargo.toml").is_file());
     let mut problems = Vec::new();
     for base in std::iter::once(program).chain(workspace) {
-        let folder: PathBuf = base.join(ROOM).components().collect();
-        let missing: Vec<&str> = FILES
-            .into_iter()
-            .filter(|file| !folder.join(file).is_file())
-            .collect();
+        let assets = base.join(ASSETS);
+        let folder = assets.join(Look::default().folder());
+        let missing = missing(&folder);
         if missing.is_empty() {
-            return Ok(folder);
+            return Ok(assets);
         }
         problems.push(format!("  {}: no {}", folder.display(), missing.join(", ")));
     }
@@ -29,9 +30,22 @@ pub fn find(program: &Path) -> Result<PathBuf, String> {
     ))
 }
 
+/// Whether the files of this view are there.
+pub fn has(assets: &Path, look: &Look) -> bool {
+    missing(&assets.join(look.folder())).is_empty()
+}
+
+fn missing(folder: &Path) -> Vec<&'static str> {
+    FILES
+        .into_iter()
+        .filter(|file| !folder.join(file).is_file())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use runout_scene::SceneKind;
     use std::fs;
 
     /// Deletes its folder at the end, also when a test fails.
@@ -45,17 +59,13 @@ mod tests {
         }
 
         fn room(&self, base: &str, files: &[&str]) -> PathBuf {
-            let folder = self
-                .0
-                .join(base)
-                .join("assets")
-                .join("evening")
-                .join("wide");
+            let assets = self.0.join(base).join("assets");
+            let folder = assets.join("evening").join("wide");
             fs::create_dir_all(&folder).expect("a folder");
             for file in files {
                 fs::write(folder.join(file), "x").expect("a file");
             }
-            folder
+            assets
         }
     }
 
@@ -76,7 +86,13 @@ mod tests {
         fs::write(scratch.0.join("Cargo.toml"), "").expect("a file");
         assert_eq!(find(&program), Ok(in_workspace));
         let beside = scratch.room("target/release", &FILES);
-        assert_eq!(find(&program), Ok(beside));
+        assert_eq!(find(&program), Ok(beside.clone()));
+        assert!(has(&beside, &Look::default()));
+        let day = Look {
+            scene: SceneKind::Day,
+            ..Look::default()
+        };
+        assert!(!has(&beside, &day));
     }
 
     #[test]
