@@ -20,6 +20,14 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 /// desktop compositor does not expect.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
+/// Textures, buffers and the like bound at any one time, over all bind groups. wgpu reserves
+/// memory for every one of them at the start: its default of a million costs about 95 MB.
+const MAX_BINDINGS: u32 = 10_000;
+
+/// wgpu asks for memory in blocks of this size, growing as needed. Starting small saves about
+/// 5 MB over `MemoryHints::MemoryUsage`; bigger resources get memory of their own either way.
+const MEMORY_BLOCKS: std::ops::Range<u64> = 1024 * 1024..64 * 1024 * 1024;
+
 /// Give up (and let the session rebuild the window) after this many failures in a row.
 const MAX_FAILURES: u32 = 20;
 
@@ -151,7 +159,13 @@ impl Gpu {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("desktop"),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                memory_hints: wgpu::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: MEMORY_BLOCKS,
+                },
+                required_limits: wgpu::Limits {
+                    max_non_sampler_bindings: MAX_BINDINGS,
+                    ..Default::default()
+                },
                 ..Default::default()
             }))?;
 
@@ -373,7 +387,7 @@ pub fn run(
             Step::RecreateSurface => {
                 // A window can carry only one swap chain, so the old one has to go first.
                 let changing = lock_device_changes();
-                surface = None;
+                drop(surface.take());
                 drop(changing);
                 control.pause(Duration::from_millis(50));
                 if control.is_stopped() {
@@ -385,7 +399,7 @@ pub fn run(
             }
             Step::RecreateDevice => {
                 let changing = lock_device_changes();
-                surface = None;
+                drop(surface.take());
                 drop(changing);
                 control.pause(Duration::from_millis(50));
                 if control.is_stopped() {
