@@ -210,9 +210,7 @@ impl Gpu {
         );
         room.read_layers(size, |layer, pixels| {
             write_layer(queue, &layers, layer, size, bytemuck::cast_slice(pixels));
-            // Upload buffers are freed only once used, so do not let all layers pile up.
-            queue.submit([]);
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            free_upload_memory(target);
         })?;
         let masks = texture(
             device,
@@ -222,6 +220,7 @@ impl Gpu {
             wgpu::TextureFormat::Rgba8Unorm,
         );
         write_layer(queue, &masks, 0, size, &room.read_masks(size)?);
+        free_upload_memory(target);
         let tone_size = room.tone.size;
         let tone = texture(
             device,
@@ -579,6 +578,10 @@ impl Gpu {
             }
             let side = width.min(height).min(self.cover_side);
             let view = self.upload(target, picture, (side, side), square_crop(width, height));
+            if self.empty {
+                // The first frame may bring six covers at once and can afford to wait.
+                free_upload_memory(target);
+            }
             self.covers.push((picture.clone(), view.clone()));
             views.push(view);
         }
@@ -965,6 +968,13 @@ fn write_layer(
         },
         extent(size.0, size.1, 1),
     );
+}
+
+/// Uploads are freed only once the GPU has used them. Waiting keeps them from piling up.
+fn free_upload_memory(target: &Target<'_>) {
+    target.queue.submit([]);
+    // An error here means a lost device, which the caller notices by itself.
+    let _ = target.device.poll(wgpu::PollType::wait_indefinitely());
 }
 
 fn view_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
