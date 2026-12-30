@@ -193,13 +193,21 @@ fn a_surface_that_cannot_be_configured_is_an_error_not_a_panic() {
 #[test]
 fn a_renderer_that_keeps_failing_is_retried_ever_more_slowly() {
     let desktop = FakeDesktop::new();
-    let (factory, made, _) = scripted(|_| Err("always".into()));
+    let begun = Arc::new(Mutex::new(Vec::new()));
+    let times = begun.clone();
+    let (factory, _, _) = scripted(move |_| {
+        times.lock().expect("lock").push(Instant::now());
+        Err("always".into())
+    });
     let mut session = desktop.session(AREA, factory);
-    session.run_until(seconds(5.0), |_| false);
-    // Starts after about 0, 0.8, 2.1 and 4.4 s, plus the time to open the device.
-    let made = made.load(Ordering::Relaxed);
-    assert!((3..=4).contains(&made), "{made} scenes");
-    assert!(session.failures() >= 3);
+    let count = |_: &Session| begun.lock().expect("lock").len() >= 4;
+    session.run_until(seconds(12.0), count);
+    let times = begun.lock().expect("lock").clone();
+    let gaps: Vec<_> = times.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert_eq!(gaps.len(), 3, "{gaps:?}");
+    for (gap, wait) in gaps.iter().zip([500, 1000, 2000]) {
+        assert!(*gap >= Duration::from_millis(wait), "{gaps:?}");
+    }
 }
 
 #[test]

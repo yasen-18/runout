@@ -268,8 +268,8 @@ impl Session {
                 // A panic must reach the session like any other failure, or the wallpaper would
                 // stay blank. Everything the closure touches is dropped or only holds flags.
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    let mut scene = factory(monitor, &waker);
-                    render::run(window, size, mode, &thread_control, &mut *scene, |stats| {
+                    let scene = factory(monitor, &waker);
+                    render::run(window, size, mode, &thread_control, scene, |stats| {
                         if log_fps {
                             println!(
                                 "{:.1} fps, longest frame {:.1} ms",

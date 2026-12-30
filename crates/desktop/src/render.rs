@@ -1,8 +1,9 @@
 //! Runs a scene with wgpu on its own thread and brings its frames to the screen.
 
+use std::cell::Cell;
 use std::num::NonZeroIsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use raw_window_handle::{
@@ -67,6 +68,27 @@ pub fn next_step(acquired: Acquired, device_lost: bool) -> Step {
         Acquired::Occluded | Acquired::Validation => Step::WaitThenTryAgain,
         Acquired::Outdated => Step::Reconfigure,
         Acquired::Lost => Step::RecreateSurface,
+    }
+}
+
+/// Held while a device is opened, prepared or closed. The graphics driver on the development PC
+/// (AMD 32.0.21030.11004) crashes or hangs when several threads do that at once, which a second
+/// monitor would cause.
+static DEVICE_CHANGES: Mutex<()> = Mutex::new(());
+
+/// Anything else in this process that opens its own device should hold this meanwhile.
+pub fn lock_device_changes() -> MutexGuard<'static, ()> {
+    DEVICE_CHANGES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs a closure at the end of a scope, however the scope is left.
+struct AtEnd<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for AtEnd<F> {
+    fn drop(&mut self) {
+        (self.0)();
     }
 }
 
@@ -253,12 +275,20 @@ pub fn run(
     size: (u32, u32),
     mode: SurfaceMode,
     control: &Control,
-    scene: &mut dyn Scene,
+    scene: Box<dyn Scene>,
     mut on_second: impl FnMut(FrameStats),
 ) -> Result<Report, Error> {
+    // Locals are dropped last to first. So on every way out `_closing` takes the lock, then the
+    // surface, device and scene go, and `closed` gives the lock back.
+    let closed = Cell::new(None);
+    let opening = lock_device_changes();
+    let mut scene = scene;
     let mut gpu = Gpu::new(mode)?;
     let mut surface = Some(gpu.surface(window, size, mode)?);
-    gpu.prepare(scene, size)?;
+    gpu.prepare(&mut *scene, size)?;
+    let _closing = AtEnd(|| closed.set(Some(lock_device_changes())));
+    drop(opening);
+
     let mut report = Report::default();
     let mut failures = 0;
     let mut next = Next::Vsync;
@@ -342,28 +372,33 @@ pub fn run(
             }
             Step::RecreateSurface => {
                 // A window can carry only one swap chain, so the old one has to go first.
+                let changing = lock_device_changes();
                 surface = None;
+                drop(changing);
                 control.pause(Duration::from_millis(50));
                 if control.is_stopped() {
                     break;
                 }
+                let _changing = lock_device_changes();
                 surface = Some(gpu.surface(window, size, mode)?);
                 report.surface_recoveries += 1;
             }
             Step::RecreateDevice => {
+                let changing = lock_device_changes();
                 surface = None;
+                drop(changing);
                 control.pause(Duration::from_millis(50));
                 if control.is_stopped() {
                     break;
                 }
+                let _changing = lock_device_changes();
                 gpu = Gpu::new(mode)?;
                 surface = Some(gpu.surface(window, size, mode)?);
-                gpu.prepare(scene, size)?;
+                gpu.prepare(&mut *scene, size)?;
                 report.device_recoveries += 1;
             }
         }
     }
-    drop(surface);
     Ok(report)
 }
 
@@ -404,6 +439,7 @@ impl Timing {
 
 /// Draws one frame of a scene off screen and returns it as BGRA rows, top first.
 pub fn snapshot(scene: &mut dyn Scene, size: (u32, u32), now: Instant) -> Result<Vec<u8>, Error> {
+    let _open = lock_device_changes();
     let gpu = Gpu::new(SurfaceMode::Visual)?;
     gpu.prepare(scene, size)?;
     let extent = wgpu::Extent3d {
