@@ -19,6 +19,6 @@ mod synthetic;
 pub mod text;
 
 pub use scene::RoomScene;
-pub use state::{Handle, Picture, State};
+pub use state::{Framing, Handle, Look, Picture, SceneKind, State};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

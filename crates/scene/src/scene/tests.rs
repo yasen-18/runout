@@ -41,7 +41,7 @@ impl Stage {
         let handle = Handle::default();
         handle.set(state);
         let screen = Offscreen::new(size).expect("GPU");
-        let mut scene = RoomScene::new(folder.path().to_path_buf(), handle.clone());
+        let mut scene = RoomScene::new(folder.assets().to_path_buf(), handle.clone());
         scene.prepare(&screen.target()).expect("prepare");
         Self {
             room: Room::open(folder.path()).expect("room"),

@@ -55,7 +55,7 @@ pub struct GpuTime {
 }
 
 pub struct RoomScene {
-    folder: PathBuf,
+    assets: PathBuf,
     handle: Handle,
     motion: Option<Motion>,
     gpu: Option<Gpu>,
@@ -63,10 +63,10 @@ pub struct RoomScene {
 }
 
 impl RoomScene {
-    /// `folder` holds the files made by `art/build.py`. Nothing is read before `prepare`.
-    pub fn new(folder: PathBuf, handle: Handle) -> Self {
+    /// `assets` holds a folder for every scene and view. Nothing is read before `prepare`.
+    pub fn new(assets: PathBuf, handle: Handle) -> Self {
         Self {
-            folder,
+            assets,
             handle,
             motion: None,
             gpu: None,
@@ -93,7 +93,8 @@ impl Scene for RoomScene {
     fn prepare(&mut self, target: &Target<'_>) -> Result<(), String> {
         // Free the old textures before making new ones.
         self.gpu = None;
-        let room = Room::open(&self.folder).map_err(|error| error.to_string())?;
+        let folder = self.assets.join(self.handle.get().look.folder());
+        let room = Room::open(&folder).map_err(|error| error.to_string())?;
         if self.motion.is_none() {
             self.motion = Some(Motion::new(&self.handle.get(), &room.lights));
         }

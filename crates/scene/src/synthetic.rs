@@ -20,17 +20,25 @@ pub fn recent(index: usize) -> [f64; 4] {
     [0.7 + shift, 0.5 + shift, 0.85 + shift, 0.75 + shift]
 }
 
-pub struct Folder(PathBuf);
+/// An `assets` folder in which only the evening's wide view exists.
+pub struct Folder {
+    assets: PathBuf,
+    room: PathBuf,
+}
 
 impl Folder {
+    pub fn assets(&self) -> &Path {
+        &self.assets
+    }
+
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.room
     }
 }
 
 impl Drop for Folder {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.assets);
     }
 }
 
@@ -103,10 +111,13 @@ fn corners([left, top, right, bottom]: [f64; 4]) -> String {
 /// Writes the room to a new folder that disappears with the returned value.
 pub fn folder(name: &str) -> Folder {
     let path = std::env::temp_dir().join(format!("runout-scene-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&path).expect("test folder");
-    let folder = Folder(path);
+    let folder = Folder {
+        room: path.join(crate::Look::default().folder()),
+        assets: path,
+    };
+    std::fs::create_dir_all(&folder.room).expect("test folder");
     let write = |name: &str, bytes: &[u8]| {
-        std::fs::write(folder.0.join(name), bytes).expect("test file");
+        std::fs::write(folder.room.join(name), bytes).expect("test file");
     };
 
     let mut room = b"RNOUT2\0\0".to_vec();
@@ -129,7 +140,7 @@ pub fn folder(name: &str) -> Folder {
                 pixels.extend([b, g, r, a]);
             }
         }
-        let path = folder.0.join("layer.png");
+        let path = folder.room.join("layer.png");
         save_png(&path, SIZE, &pixels).expect("layer");
         let png = std::fs::read(&path).expect("layer");
         room.extend((png.len() as u32).to_le_bytes());
@@ -137,7 +148,7 @@ pub fn folder(name: &str) -> Folder {
     }
     write("room.bin", &room);
     write("tone.bin", &tone_file());
-    save_png(&folder.0.join("masks.png"), SIZE, &masks).expect("masks");
+    save_png(&folder.room.join("masks.png"), SIZE, &masks).expect("masks");
 
     let mut quads = vec![
         format!("\"cover\":{}", corners(COVER)),

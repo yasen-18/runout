@@ -1,5 +1,6 @@
 //! What the room shows, handed in from any thread.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// A decoded picture: display-encoded (sRGB) RGBA, four bytes a pixel, top row first.
@@ -35,6 +36,80 @@ impl std::fmt::Debug for Picture {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SceneKind {
+    Day,
+    #[default]
+    Evening,
+    Turntable,
+}
+
+/// How near the camera stands. `Turntable` has only one view and ignores it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Framing {
+    #[default]
+    Wide,
+    Mid,
+    Close,
+}
+
+#[derive(Clone, Debug)]
+pub struct Look {
+    pub scene: SceneKind,
+    pub framing: Framing,
+    /// `false` shows only the things, over the user's own wallpaper.
+    pub background: bool,
+    /// 0.5 to 1.5, used only without background. Anchored to the bottom centre.
+    pub size: f32,
+    /// For the frame on the wall. `None` hangs our own painting there.
+    pub photo: Option<Arc<Picture>>,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            scene: SceneKind::default(),
+            framing: Framing::default(),
+            background: true,
+            size: 1.0,
+            photo: None,
+        }
+    }
+}
+
+/// The photo counts as the same only if it is the same `Arc`.
+impl PartialEq for Look {
+    fn eq(&self, other: &Self) -> bool {
+        let same_photo = match (&self.photo, &other.photo) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        same_photo
+            && self.scene == other.scene
+            && self.framing == other.framing
+            && self.background == other.background
+            && self.size == other.size
+    }
+}
+
+impl Look {
+    /// Where the files are, inside the `assets` folder.
+    pub fn folder(&self) -> PathBuf {
+        let scene = match self.scene {
+            SceneKind::Day => "day",
+            SceneKind::Evening => "evening",
+            SceneKind::Turntable => return "turntable".into(),
+        };
+        let framing = match self.framing {
+            Framing::Wide => "wide",
+            Framing::Mid => "mid",
+            Framing::Close => "close",
+        };
+        [scene, framing].iter().collect()
+    }
+}
+
 /// Pictures are compared by `Arc`, not by content, so reuse the same `Arc` for the same cover.
 #[derive(Clone, Debug)]
 pub struct State {
@@ -48,6 +123,9 @@ pub struct State {
     /// `false` holds the record still and freezes the light. Covers still fade.
     pub animate: bool,
     pub drift_light: bool,
+    pub look: Look,
+    /// Whether to write title and artist into the picture.
+    pub show_text: bool,
 }
 
 impl Default for State {
@@ -60,6 +138,8 @@ impl Default for State {
             artist: String::new(),
             animate: true,
             drift_light: true,
+            look: Look::default(),
+            show_text: true,
         }
     }
 }
@@ -97,6 +177,37 @@ mod tests {
         assert!(Picture::new(2, 2, vec![0; 15]).is_none());
         assert!(Picture::new(0, 2, vec![]).is_none());
         assert!(Picture::new(u32::MAX, u32::MAX, vec![0; 4]).is_none());
+    }
+
+    #[test]
+    fn looks_compare_photos_by_pointer() {
+        let photo = || Picture::new(1, 1, vec![1; 4]).map(Arc::new);
+        let look = Look {
+            photo: photo(),
+            ..Look::default()
+        };
+        assert_eq!(look, look.clone());
+        let other = Look {
+            photo: photo(),
+            ..look.clone()
+        };
+        assert_ne!(look, other);
+        assert_ne!(look, Look::default());
+    }
+
+    #[test]
+    fn every_view_has_its_folder() {
+        let folder = |scene, framing| {
+            let look = Look {
+                scene,
+                framing,
+                ..Look::default()
+            };
+            look.folder().to_string_lossy().replace('\\', "/")
+        };
+        assert_eq!(folder(SceneKind::Evening, Framing::Wide), "evening/wide");
+        assert_eq!(folder(SceneKind::Day, Framing::Mid), "day/mid");
+        assert_eq!(folder(SceneKind::Turntable, Framing::Close), "turntable");
     }
 
     #[test]

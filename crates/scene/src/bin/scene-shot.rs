@@ -10,7 +10,7 @@ use runout_scene::image::save_png;
 use runout_scene::offscreen::Offscreen;
 use runout_scene::{Error, Handle, Picture, RoomScene, State};
 
-const USAGE: &str = "scene-shot [--folder assets/evening/wide] [--out target/proto/scene.png]
+const USAGE: &str = "scene-shot [--assets assets] [--out target/proto/scene.png]
   --size 1920x1200   screen size
   --time 2           seconds after the start
   --change 1.8       change the track at this time
@@ -22,7 +22,7 @@ const USAGE: &str = "scene-shot [--folder assets/evening/wide] [--out target/pro
   --measure          also print GPU and processor time per frame, at 60 frames a second";
 
 struct Options {
-    folder: PathBuf,
+    assets: PathBuf,
     out: PathBuf,
     size: (u32, u32),
     time: f64,
@@ -38,7 +38,7 @@ struct Options {
 
 fn options() -> Result<Options, Error> {
     let mut options = Options {
-        folder: "assets/evening/wide".into(),
+        assets: "assets".into(),
         out: "target/proto/scene.png".into(),
         size: (1920, 1200),
         time: 2.0,
@@ -55,7 +55,7 @@ fn options() -> Result<Options, Error> {
     while let Some(name) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{name} needs a value"));
         match name.as_str() {
-            "--folder" => options.folder = value()?.into(),
+            "--assets" => options.assets = value()?.into(),
             "--out" => options.out = value()?.into(),
             "--size" => {
                 let size = value()?;
@@ -146,11 +146,12 @@ fn main() -> Result<(), Error> {
         artist: options.artist.clone(),
         animate: options.animate,
         drift_light: true,
+        ..State::default()
     });
 
     let screen = Offscreen::new(options.size)?;
     let view = screen.view();
-    let mut scene = RoomScene::new(options.folder.clone(), handle.clone());
+    let mut scene = RoomScene::new(options.assets.clone(), handle.clone());
     if options.measure {
         scene.measure();
     }
