@@ -10,10 +10,10 @@ use runout_desktop::scene::{Next, Scene, Target};
 
 use crate::Error;
 use crate::geometry::{Area, Fit, Quad, longest_edge, quad_to_square, square_crop};
-use crate::motion::{Art, Changes, Motion, RECENT, Words};
+use crate::motion::{Art, Changes, Fade, Motion, RECENT, Words};
 use crate::room::{MOST_LAYERS, Room};
 use crate::state::{Handle, Picture};
-use crate::text::{Style, rasterise};
+use crate::text::{Style, Writer};
 
 /// Cover, label, picture and the recent covers.
 const PLANES: usize = 3 + RECENT;
@@ -26,7 +26,9 @@ const PAPER: [u8; 4] = [242, 229, 208, 255];
 
 /// Top of the text in room coordinates: on the desk in front of the turntable.
 const TEXT_TOP: f64 = 0.835;
-/// On wide screens the text moves up to stay this far above the lower edge, clear of the taskbar.
+/// The same on the desk in front of the cover's stand.
+const TEXT_TOP_AT_STAND: f64 = 0.765;
+/// Share of the screen's height kept free below the text, for the taskbar.
 const TEXT_BOTTOM_MARGIN: f64 = 0.045;
 
 #[repr(C)]
@@ -122,12 +124,19 @@ fn next(changes: Changes) -> Next {
     }
 }
 
-/// Where the text goes: centred under the record.
-fn text_place(fit: &Fit, record: f64, style: &Style, screen: (u32, u32)) -> (u32, u32) {
+/// Where the text goes: centred under the record, or under the cover if a wide screen cuts off
+/// the desk in front of the turntable.
+fn text_place(fit: &Fit, room: &Room, style: &Style, screen: (u32, u32)) -> (u32, u32) {
     let (width, height) = (f64::from(screen.0), f64::from(screen.1));
-    let left = record - f64::from(style.width) / 2.0;
     let lowest = height * (1.0 - TEXT_BOTTOM_MARGIN) - f64::from(style.height);
-    let top = fit.place(DVec2::new(0.0, TEXT_TOP)).y.min(lowest);
+    let row = |top| fit.place(DVec2::new(0.0, top)).y;
+    let (quad, top) = if row(TEXT_TOP) <= lowest {
+        (&room.label, row(TEXT_TOP))
+    } else {
+        (&room.cover, row(TEXT_TOP_AT_STAND).min(lowest))
+    };
+    let middle = fit.place(quad.iter().sum::<DVec2>() / 4.0).x;
+    let left = middle - f64::from(style.width) / 2.0;
     (
         left.clamp(0.0, (width - f64::from(style.width)).max(0.0)) as u32,
         top.max(0.0) as u32,
@@ -160,7 +169,10 @@ struct Gpu {
     cover_side: u32,
     /// `None` until the covers are known.
     bindings: Option<wgpu::BindGroup>,
+    /// The covers in `bindings`, in that order.
+    bound: Vec<Art>,
 
+    writer: Writer,
     style: Style,
     words: [Words; 2],
     words_texture: wgpu::Texture,
@@ -270,8 +282,7 @@ impl Gpu {
         let recent = room.recent.map(|quad| on_screen(&quad));
 
         let style = Style::for_screen(size);
-        let record = label.iter().map(|corner| corner.x).sum::<f64>() / 4.0;
-        let (text_x, text_y) = text_place(&fit, record, &style, size);
+        let (text_x, text_y) = text_place(&fit, room, &style, size);
         let words_texture = texture(
             device,
             "words",
@@ -358,6 +369,8 @@ impl Gpu {
                 .next_multiple_of(64)
                 .clamp(64, 1024),
             bindings: None,
+            bound: Vec::new(),
+            writer: Writer::new()?,
             style,
             words: Default::default(),
             words_texture,
@@ -401,7 +414,7 @@ impl Gpu {
         if changes.cover || changes.stack || self.bindings.is_none() {
             self.bind_covers(target, motion);
         }
-        self.update_words(target, motion)?;
+        let words = self.update_words(target, motion, now)?;
 
         for (weight, new) in self.uniforms.weights.iter_mut().zip(motion.weights()) {
             *weight = *new;
@@ -413,7 +426,7 @@ impl Gpu {
         self.uniforms.fade = [
             motion.cover.amount(now),
             motion.stack.amount(now),
-            motion.words.amount(now),
+            words,
             0.0,
         ];
         target
@@ -488,16 +501,33 @@ impl Gpu {
         }
     }
 
-    fn update_words(&mut self, target: &Target<'_>, motion: &Motion) -> Result<(), Error> {
-        for (layer, words) in [&motion.words.from, &motion.words.to]
-            .into_iter()
-            .enumerate()
-        {
-            // The texture starts out cleared, which matches empty words.
-            if self.words[layer] == *words {
-                continue;
-            }
-            let pixels = rasterise(words, &self.style)?;
+    /// Makes sure the words on show are in the texture. Returns the share of layer 1 to show.
+    fn update_words(
+        &mut self,
+        target: &Target<'_>,
+        motion: &Motion,
+        now: Instant,
+    ) -> Result<f32, Error> {
+        let Fade { from, to, .. } = &motion.words;
+        // After a fade the new words are already in the other layer, so they only swap roles.
+        let old = usize::from(self.words[0] != *from && self.words[1] == *from);
+        self.write_words(target, old, from)?;
+        if from != to {
+            self.write_words(target, 1 - old, to)?;
+        }
+        let amount = motion.words.amount(now);
+        Ok(if old == 0 { amount } else { 1.0 - amount })
+    }
+
+    fn write_words(
+        &mut self,
+        target: &Target<'_>,
+        layer: usize,
+        words: &Words,
+    ) -> Result<(), Error> {
+        // The texture starts out cleared, which matches empty words.
+        if self.words[layer] != *words {
+            let pixels = self.writer.rasterise(words, &self.style)?;
             let size = (self.style.width, self.style.height);
             write_layer(
                 target.queue,
@@ -513,11 +543,15 @@ impl Gpu {
 
     /// Uploads covers not seen before, drops those no longer shown and binds the rest.
     fn bind_covers(&mut self, target: &Target<'_>, motion: &Motion) {
-        let shown: Vec<&Art> = [&motion.cover.from, &motion.cover.to]
+        let shown: Vec<Art> = [&motion.cover.from, &motion.cover.to]
             .into_iter()
             .chain(&motion.stack.from)
             .chain(&motion.stack.to)
+            .cloned()
             .collect();
+        if self.bindings.is_some() && self.bound == shown {
+            return;
+        }
         self.covers.retain(|(cover, _)| {
             shown
                 .iter()
@@ -525,7 +559,7 @@ impl Gpu {
         });
         let limit = target.device.limits().max_texture_dimension_2d;
         let mut views = vec![self.picture.clone()];
-        for art in shown {
+        for art in &shown {
             let Some(picture) = &art.0 else {
                 views.push(self.paper.clone());
                 continue;
@@ -571,6 +605,7 @@ impl Gpu {
             layout: &self.layout,
             entries: &entries,
         }));
+        self.bound = shown;
     }
 
     /// Puts part of a picture on the GPU at the wanted size, with mip levels.

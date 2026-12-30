@@ -107,7 +107,7 @@ fn recent(index: u32, s: Spot) -> vec3f {
 fn glow(position: vec2f) -> vec3f {
     let offset = (position - room.bulb.xy) / room.bulb.z;
     let d = dot(offset, offset);
-    let light = 0.30 * exp(-d / 1.6) + 0.055 * exp(-d / 9.0) + 0.012 * exp(-d / 60.0);
+    let light = 0.35 * exp(-d / 1.8) + 0.085 * exp(-d / 10.0) + 0.018 * exp(-d / 70.0);
     return light * room.bulb.w * vec3f(1.0, 0.42, 0.13);
 }
 

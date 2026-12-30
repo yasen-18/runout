@@ -16,7 +16,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad};
+use windows::Win32::Graphics::Imaging::{
+    GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapCacheOnLoad,
+};
 use windows::core::w;
 use windows_numerics::Vector2;
 
@@ -55,82 +57,109 @@ fn title_height(font: f32) -> f32 {
     font * 1.55
 }
 
-/// How much of each pixel is text, one byte each, top row first.
-pub fn rasterise(words: &Words, style: &Style) -> Result<Vec<u8>, Error> {
-    let (width, height) = (style.width, style.height);
-    let mut pixels = vec![0u8; width as usize * height as usize * 4];
-    let title = tidy(&words.title);
-    let artist = tidy(&words.artist);
-    if !(title.is_empty() && artist.is_empty()) {
+/// Draws words. Making one takes longer than drawing the text, so keep it.
+pub struct Writer {
+    imaging: IWICImagingFactory,
+    writer: IDWriteFactory,
+    drawing: ID2D1Factory,
+}
+
+// SAFETY: none of the three belongs to a thread. DirectWrite's shared factory and the imaging factory
+// may be used from any thread, and the "single-threaded" Direct2D factory only asks not to be used by
+// two at once. `Writer` is not `Sync`, so one thread at a time has it.
+unsafe impl Send for Writer {}
+
+impl Writer {
+    pub fn new() -> Result<Self, Error> {
         let imaging = crate::image::factory()?;
-        let split = title_height(style.title);
-        // SAFETY: plain COM calls on live objects that all stay on this thread; every structure
-        // passed by reference outlives its call.
-        unsafe {
-            let writer: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let drawing: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let bitmap = imaging.CreateBitmap(
-                width,
-                height,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapCacheOnLoad,
-            )?;
-            let target = drawing.CreateWicBitmapRenderTarget(
-                &bitmap,
-                &D2D1_RENDER_TARGET_PROPERTIES {
-                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    ..Default::default()
-                },
-            )?;
-            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            target.BeginDraw();
-            target.Clear(None);
-            for (text, font, weight, strength, top) in [
-                (
-                    &title,
-                    style.title,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    TITLE_STRENGTH,
-                    0.0,
-                ),
-                (
-                    &artist,
-                    style.artist,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    ARTIST_STRENGTH,
-                    split,
-                ),
-            ] {
-                if text.is_empty() {
-                    continue;
-                }
-                let layout = line(&writer, text, font, weight, width as f32)?;
-                let colour = D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: strength,
-                };
-                let brush = target.CreateSolidColorBrush(&colour, None)?;
-                let origin = Vector2 { X: 0.0, Y: top };
-                target.DrawTextLayout(origin, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            }
-            target.EndDraw(None, None)?;
-            bitmap.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
-        }
+        // SAFETY: no preconditions beyond COM being available, which `imaging` shows.
+        let (writer, drawing) = unsafe {
+            (
+                DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
+            )
+        };
+        Ok(Self {
+            imaging,
+            writer,
+            drawing,
+        })
     }
-    Ok(pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|pixel| pixel[3])
-        .collect())
+
+    /// How much of each pixel is text, one byte each, top row first.
+    pub fn rasterise(&self, words: &Words, style: &Style) -> Result<Vec<u8>, Error> {
+        let (width, height) = (style.width, style.height);
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        let title = tidy(&words.title);
+        let artist = tidy(&words.artist);
+        if !(title.is_empty() && artist.is_empty()) {
+            let split = title_height(style.title);
+            // SAFETY: plain COM calls on live objects that all stay on this thread; every structure
+            // passed by reference outlives its call.
+            unsafe {
+                let bitmap = self.imaging.CreateBitmap(
+                    width,
+                    height,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapCacheOnLoad,
+                )?;
+                let target = self.drawing.CreateWicBitmapRenderTarget(
+                    &bitmap,
+                    &D2D1_RENDER_TARGET_PROPERTIES {
+                        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        ..Default::default()
+                    },
+                )?;
+                target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                target.BeginDraw();
+                target.Clear(None);
+                for (text, font, weight, strength, top) in [
+                    (
+                        &title,
+                        style.title,
+                        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                        TITLE_STRENGTH,
+                        0.0,
+                    ),
+                    (
+                        &artist,
+                        style.artist,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        ARTIST_STRENGTH,
+                        split,
+                    ),
+                ] {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let layout = line(&self.writer, text, font, weight, width as f32)?;
+                    let colour = D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: strength,
+                    };
+                    let brush = target.CreateSolidColorBrush(&colour, None)?;
+                    let origin = Vector2 { X: 0.0, Y: top };
+                    target.DrawTextLayout(origin, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+                target.EndDraw(None, None)?;
+                bitmap.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
+            }
+        }
+        Ok(pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| pixel[3])
+            .collect())
+    }
 }
 
 /// One line, centred, ending in an ellipsis if it does not fit.
@@ -207,7 +236,12 @@ mod tests {
             title: title.into(),
             artist: artist.into(),
         };
-        (style, rasterise(&words, &style).expect("text"))
+        (
+            style,
+            Writer::new()
+                .and_then(|writer| writer.rasterise(&words, &style))
+                .expect("text"),
+        )
     }
 
     /// First and last column with text.

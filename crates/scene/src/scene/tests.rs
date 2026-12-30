@@ -178,7 +178,7 @@ fn the_picture_matches_a_slow_reference() {
         }
         let away = (DVec2::new(f64::from(x) + 0.5, f64::from(y) + 0.5) - bulb).as_vec2() / radius;
         let d = away.length_squared();
-        let glow = 0.30 * (-d / 1.6).exp() + 0.055 * (-d / 9.0).exp() + 0.012 * (-d / 60.0).exp();
+        let glow = 0.35 * (-d / 1.8).exp() + 0.085 * (-d / 10.0).exp() + 0.018 * (-d / 70.0).exp();
         let light = [0, 1, 2].map(|c| light[c] + glow * [1.0, 0.42, 0.13][c]);
         let wanted = tone(&stage.room, light);
         for c in 0..3 {
@@ -306,15 +306,24 @@ fn drawing_before_preparing_is_an_error_not_a_crash() {
 }
 
 #[test]
-fn text_stays_on_wide_screens() {
-    for size in [(1920, 1200), (2560, 1440), (3440, 1440), (1080, 1920)] {
-        let fit = Fit::cover((2560, 1440), size);
+fn text_stays_clear_of_the_turntable_and_the_taskbar() {
+    let folder = synthetic::folder("text-place");
+    let mut room = Room::open(folder.path()).expect("room");
+    room.size = (2560, 1440);
+    for (size, under_record) in [
+        ((1920, 1200), true),
+        ((2560, 1440), true),
+        ((3440, 1440), false),
+        ((1080, 1920), true),
+    ] {
+        let fit = Fit::cover(room.size, size);
         let style = Style::for_screen(size);
-        let (x, y) = text_place(&fit, f64::from(size.0) * 0.45, &style, size);
+        let (x, y) = text_place(&fit, &room, &style, size);
         assert!(x + style.width <= size.0, "{size:?}");
-        assert!(
-            f64::from(y + style.height) <= f64::from(size.1) * 0.956,
-            "{size:?}"
-        );
+        assert!(f64::from(y + style.height) <= f64::from(size.1) * 0.956);
+        let middle = f64::from(x) + f64::from(style.width) / 2.0;
+        // The label is centred in the made-up room and the cover lies left of it.
+        let centred = (middle - f64::from(size.0) / 2.0).abs() < 2.0;
+        assert_eq!(centred, under_record, "{size:?}");
     }
 }
