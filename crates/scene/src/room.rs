@@ -3,9 +3,10 @@
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::DVec2;
-use windows::Data::Json::{JsonArray, JsonObject};
+use windows::Data::Json::{JsonArray, JsonObject, JsonValueType};
 use windows::core::h;
 
 use crate::Error;
@@ -28,18 +29,25 @@ pub struct Tone {
     pub table: Vec<u8>,
 }
 
+pub struct Bulb {
+    pub centre: DVec2,
+    /// Share of the room's height.
+    pub radius: f64,
+}
+
 /// Everything except the big pictures, which are read once a screen size is known.
 pub struct Room {
     folder: PathBuf,
     pub size: (u32, u32),
     pub lights: Vec<String>,
-    pub cover: Quad,
-    pub label: Quad,
-    pub picture: Quad,
-    pub recent: [Quad; RECENT],
-    pub bulb: DVec2,
-    /// Share of the room's height.
-    pub bulb_radius: f64,
+    // A scene leaves out what it does not have.
+    pub cover: Option<Quad>,
+    pub label: Option<Quad>,
+    pub picture: Option<Quad>,
+    pub recent: [Option<Quad>; RECENT],
+    pub bulb: Option<Bulb>,
+    /// Extra light on the cover on the stand: red, green, blue.
+    pub stand_light: Option<[f32; 3]>,
     /// In stops, applied before the tone curve.
     pub exposure: f64,
     pub tone: Tone,
@@ -67,19 +75,30 @@ impl Room {
             .map(|i| Ok(names.GetStringAt(i)?.to_string()))
             .collect::<Result<Vec<_>, Error>>()?;
         let quads = json.GetNamedObject(h!("quads"))?;
-        let quad = |name: &str| -> Result<Quad, Error> {
+        let quad = |name: &str| -> Result<Option<Quad>, Error> {
+            if !quads.HasKey(&name.into())? {
+                return Ok(None);
+            }
             let corners = quads.GetNamedArray(&name.into())?;
             let mut quad = [DVec2::ZERO; 4];
             for (i, corner) in quad.iter_mut().enumerate() {
                 *corner = point(&corners.GetArrayAt(i as u32)?)?;
             }
-            Ok(quad)
+            Ok(Some(quad))
         };
-        let mut recent = [[DVec2::ZERO; 4]; RECENT];
+        let mut recent = [None; RECENT];
         for (i, corners) in recent.iter_mut().enumerate() {
             *corners = quad(&format!("recent{i}"))?;
         }
-        let bulb = json.GetNamedObject(h!("bulb"))?;
+        let bulb = if json.HasKey(h!("bulb"))? {
+            let bulb = json.GetNamedObject(h!("bulb"))?;
+            Some(Bulb {
+                centre: point(&bulb.GetNamedArray(h!("centre"))?)?,
+                radius: bulb.GetNamedNumber(h!("radius"))?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             folder: PathBuf::new(),
             size: (size.x as u32, size.y as u32),
@@ -88,8 +107,8 @@ impl Room {
             label: quad("label")?,
             picture: quad("picture")?,
             recent,
-            bulb: point(&bulb.GetNamedArray(h!("centre"))?)?,
-            bulb_radius: bulb.GetNamedNumber(h!("radius"))?,
+            bulb,
+            stand_light: stand_light(&json)?,
             exposure: json.GetNamedNumber(h!("exposure"))?,
             tone: Tone {
                 size: 0,
@@ -99,12 +118,14 @@ impl Room {
         })
     }
 
-    /// Calls `write` with each layer, already scaled to the screen, one at a time so that only
-    /// one is ever in memory.
+    /// Calls `write` with each layer, already scaled to the screen. Unpacks one at a time, so that
+    /// only as many are in memory as the caller keeps. Setting `stop` ends it early with an error.
     pub fn read_layers(
         &self,
+        fit: &Fit,
         screen: (u32, u32),
-        mut write: impl FnMut(u32, &[u32]),
+        stop: &AtomicBool,
+        mut write: impl FnMut(u32, Vec<u32>),
     ) -> Result<(), Error> {
         let path = self.folder.join("room.bin");
         let file = File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -124,7 +145,7 @@ impl Room {
             return Err(format!("room.bin has {count} layers, not {}", self.lights.len()).into());
         }
 
-        let (columns, rows) = self.axes(screen, 1.0);
+        let (columns, rows) = self.axes(fit, screen, 1.0);
         let width = size.0 as usize;
         let mut bytes = vec![0; width * 4];
         left -= ROOM_HEADER;
@@ -146,8 +167,13 @@ impl Room {
                 &rows,
                 width,
                 |y, row| {
-                    if let Err(error) = picture.read(y as u32, &mut bytes) {
-                        failure.get_or_insert(error);
+                    if failure.is_some() {
+                        return;
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        failure = Some("no longer wanted".into());
+                    } else if let Err(error) = picture.read(y as u32, &mut bytes) {
+                        failure = Some(error);
                     }
                     for (pixel, value) in row.iter_mut().zip(bytes.as_chunks().0) {
                         *pixel = rgb9e5::decode(u32::from_le_bytes(*value));
@@ -158,21 +184,21 @@ impl Room {
             if let Some(error) = failure {
                 return Err(format!("layer {layer} in room.bin: {error}").into());
             }
-            write(layer, &output);
+            write(layer, output);
         }
         Ok(())
     }
 
     /// RGBA masks at screen size. Red, green, blue: how much of the pixel is cover, label and
     /// picture. Alpha: see `pack_recent`.
-    pub fn read_masks(&self, screen: (u32, u32)) -> Result<Vec<u8>, Error> {
+    pub fn read_masks(&self, fit: &Fit, screen: (u32, u32)) -> Result<Vec<u8>, Error> {
         let (width, height, pixels) = crate::image::load(&self.folder.join("masks.png"))?;
         if (width, height) != self.size {
             return Err("masks.png does not match scene.json".into());
         }
         // The recent covers have hard edges in the file, so they get a slightly wider filter.
-        let (columns, rows) = self.axes(screen, 1.4);
-        let (sharp_columns, sharp_rows) = self.axes(screen, 1.0);
+        let (columns, rows) = self.axes(fit, screen, 1.4);
+        let (sharp_columns, sharp_rows) = self.axes(fit, screen, 1.0);
         let source = pixels.as_chunks::<4>().0;
         let source_row = |y: usize| &source[y * width as usize..][..width as usize];
         let mut output = vec![0; screen.0 as usize * screen.1 as usize * 4];
@@ -224,8 +250,45 @@ impl Room {
         Ok(output)
     }
 
-    fn axes(&self, screen: (u32, u32), softness: f64) -> (Axis, Axis) {
-        let fit = Fit::cover(self.size, screen);
+    /// For the room without its background, RGBA at screen size. Red: how much of the pixel is one of
+    /// the things. Green: how dark their shadow is. All 0 beyond the room's picture.
+    pub fn read_cutout(&self, fit: &Fit, screen: (u32, u32)) -> Result<Vec<u8>, Error> {
+        let (width, height, pixels) = crate::image::load(&self.folder.join("cutout.png"))?;
+        if (width, height) != self.size {
+            return Err("cutout.png does not match scene.json".into());
+        }
+        let source = pixels.as_chunks::<4>().0;
+        let (columns, rows) = self.axes(fit, screen, 1.0);
+        let inside = |at: usize, origin: f64, length: u32| {
+            let at = origin + (at as f64 + 0.5) / fit.scale;
+            (0.0..f64::from(length)).contains(&at)
+        };
+        let mut output = Vec::with_capacity(screen.0 as usize * screen.1 as usize * 4);
+        resample::<2>(
+            &columns,
+            &rows,
+            width as usize,
+            |y, row| {
+                let source = &source[y * width as usize..][..width as usize];
+                for (pixel, [things, shadow, ..]) in row.iter_mut().zip(source) {
+                    *pixel = [*things, *shadow].map(f32::from);
+                }
+            },
+            |y, row| {
+                let row_inside = inside(y, fit.origin.y, height);
+                output.extend(row.iter().enumerate().flat_map(|(x, pixel)| {
+                    if row_inside && inside(x, fit.origin.x, width) {
+                        [pixel[0].round() as u8, pixel[1].round() as u8, 0, 0]
+                    } else {
+                        [0; 4]
+                    }
+                }));
+            },
+        );
+        Ok(output)
+    }
+
+    fn axes(&self, fit: &Fit, screen: (u32, u32), softness: f64) -> (Axis, Axis) {
         let axis = |source: u32, output: u32, origin| {
             Axis::new(
                 source as usize,
@@ -257,6 +320,25 @@ fn pack_recent(shares: &[f32; RECENT]) -> u8 {
     } else {
         most as u8 * 40 + steps
     }
+}
+
+/// One number for all colours, or one each.
+fn stand_light(json: &JsonObject) -> Result<Option<[f32; 3]>, Error> {
+    let name = h!("stand_light");
+    if !json.HasKey(name)? {
+        return Ok(None);
+    }
+    let light = if json.GetNamedValue(name)?.ValueType()? == JsonValueType::Array {
+        let values = json.GetNamedArray(name)?;
+        [
+            values.GetNumberAt(0)?,
+            values.GetNumberAt(1)?,
+            values.GetNumberAt(2)?,
+        ]
+    } else {
+        [json.GetNamedNumber(name)?; 3]
+    };
+    Ok(Some(light.map(|value| value as f32)))
 }
 
 fn point(array: &JsonArray) -> Result<DVec2, Error> {
@@ -302,6 +384,10 @@ mod tests {
     use super::*;
     use crate::synthetic;
 
+    fn unscaled() -> Fit {
+        Fit::cover(synthetic::SIZE, synthetic::SIZE)
+    }
+
     #[test]
     fn recent_covers_keep_their_index_and_edge() {
         assert_eq!(pack_recent(&[0.0; 5]), 0);
@@ -328,19 +414,66 @@ mod tests {
         let room = Room::open(folder.path()).expect("synthetic room");
         assert_eq!(room.lights, synthetic::LIGHTS);
         let mut layers = Vec::new();
-        room.read_layers(synthetic::SIZE, |_, pixels| layers.push(pixels.to_vec()))
-            .expect("layers");
+        room.read_layers(
+            &unscaled(),
+            synthetic::SIZE,
+            &AtomicBool::new(false),
+            |_, pixels| {
+                layers.push(pixels);
+            },
+        )
+        .expect("layers");
         for (i, layer) in layers.iter().enumerate() {
             for (at, value) in layer.iter().enumerate() {
                 let (x, y) = (at as u32 % synthetic::SIZE.0, at as u32 / synthetic::SIZE.0);
                 assert_eq!(*value, rgb9e5::encode(synthetic::light(i, x, y)));
             }
         }
-        let masks = room.read_masks(synthetic::SIZE).expect("masks");
+        let masks = room
+            .read_masks(&unscaled(), synthetic::SIZE)
+            .expect("masks");
         for (at, pixel) in masks.as_chunks::<4>().0.iter().enumerate() {
             let (x, y) = (at as u32 % synthetic::SIZE.0, at as u32 / synthetic::SIZE.0);
             assert_eq!(pixel[..3], synthetic::mask(x, y)[..3]);
         }
+    }
+
+    #[test]
+    fn a_room_with_only_a_record_is_enough() {
+        let text = r#"{"size":[8,8],"layers":["key"],"exposure":0,"stand_light":2,
+            "quads":{"label":[[0,0],[1,0],[1,1],[0,1]]}}"#;
+        let room = Room::parse(text).expect("a room");
+        assert!(room.label.is_some() && room.cover.is_none() && room.picture.is_none());
+        assert!(room.bulb.is_none() && room.recent.iter().all(Option::is_none));
+        assert_eq!(room.stand_light, Some([2.0; 3]));
+        let text = text.replace("\"stand_light\":2", "\"stand_light\":[1,2.5,3]");
+        let room = Room::parse(&text).expect("a room");
+        assert_eq!(room.stand_light, Some([1.0, 2.5, 3.0]));
+        assert!(Room::parse(&text.replace("[1,2.5,3]", "[1]")).is_err());
+    }
+
+    #[test]
+    fn a_cutout_ends_where_the_picture_does() {
+        let folder = synthetic::folder("cutout");
+        let room = Room::open(folder.path()).expect("synthetic room");
+        let (width, height) = synthetic::SIZE;
+        let same = room
+            .read_cutout(&unscaled(), synthetic::SIZE)
+            .expect("cutout");
+        for (at, pixel) in same.as_chunks::<4>().0.iter().enumerate() {
+            let at = at as u32;
+            assert_eq!(pixel[..2], synthetic::cutout(at % width, at / width)[..2]);
+        }
+        let half = Fit::standing(synthetic::SIZE, synthetic::SIZE, 0.5);
+        let small = room.read_cutout(&half, synthetic::SIZE).expect("cutout");
+        for (at, pixel) in small.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (at as u32 % width, at as u32 / width);
+            let inside = (width / 4..width * 3 / 4).contains(&x) && y >= height / 2;
+            assert!(inside || *pixel == [0; 4], "{x} {y}");
+        }
+        assert!(small.contains(&255));
+        std::fs::remove_file(folder.path().join("cutout.png")).expect("removed");
+        assert!(room.read_cutout(&half, synthetic::SIZE).is_err());
     }
 
     #[test]
@@ -350,7 +483,15 @@ mod tests {
         let bytes = std::fs::read(&path).expect("room.bin");
         std::fs::write(&path, &bytes[..bytes.len() - 5]).expect("write");
         let room = Room::open(folder.path()).expect("synthetic room");
-        assert!(room.read_layers(synthetic::SIZE, |_, _| {}).is_err());
+        assert!(
+            room.read_layers(
+                &unscaled(),
+                synthetic::SIZE,
+                &AtomicBool::new(false),
+                |_, _| {}
+            )
+            .is_err()
+        );
         assert!(Room::open(&folder.path().join("nowhere")).is_err());
     }
 }

@@ -94,6 +94,20 @@ impl PartialEq for Look {
 }
 
 impl Look {
+    /// Without the wishes that make no difference, so that changing those loads nothing.
+    pub fn simplified(&self) -> Self {
+        let mut look = self.clone();
+        if look.scene == SceneKind::Turntable {
+            look.framing = Framing::default();
+        }
+        look.size = if look.background || !look.size.is_finite() {
+            1.0
+        } else {
+            look.size.clamp(0.5, 1.5)
+        };
+        look
+    }
+
     /// Where the files are, inside the `assets` folder.
     pub fn folder(&self) -> PathBuf {
         let scene = match self.scene {
@@ -193,6 +207,32 @@ mod tests {
         };
         assert_ne!(look, other);
         assert_ne!(look, Look::default());
+    }
+
+    #[test]
+    fn wishes_without_effect_do_not_count() {
+        let look = |change: fn(&mut Look)| {
+            let mut look = Look::default();
+            change(&mut look);
+            look.simplified()
+        };
+        assert_eq!(look(|look| look.size = 0.7), Look::default());
+        assert_ne!(look(|look| look.framing = Framing::Mid), Look::default());
+        let deck = look(|look| look.scene = SceneKind::Turntable);
+        let near = |look: &mut Look| {
+            look.scene = SceneKind::Turntable;
+            look.framing = Framing::Close;
+        };
+        assert_eq!(look(near), deck);
+        let size = |size| {
+            let look = Look {
+                background: false,
+                size,
+                ..Look::default()
+            };
+            look.simplified().size
+        };
+        assert_eq!([0.7, 9.0, 0.1, f32::NAN].map(size), [0.7, 1.5, 0.5, 1.0]);
     }
 
     #[test]

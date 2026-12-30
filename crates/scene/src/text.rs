@@ -25,8 +25,8 @@ use windows_numerics::Vector2;
 use crate::Error;
 use crate::motion::Words;
 
-const TITLE_STRENGTH: f32 = 0.82;
-const ARTIST_STRENGTH: f32 = 0.56;
+/// Blurring thin letters leaves little of them, so the edge is made this much stronger.
+const EDGE_STRENGTH: f32 = 4.5;
 
 /// Sizes in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,6 +35,11 @@ pub struct Style {
     pub height: u32,
     pub title: f32,
     pub artist: f32,
+    /// How solid the letters are: title and artist.
+    pub strength: (f32, f32),
+    /// Free space on every side for the soft dark edge that makes text readable on any wallpaper.
+    /// 0 draws no such edge.
+    pub margin: u32,
 }
 
 impl Style {
@@ -48,6 +53,21 @@ impl Style {
             height: (title_height(title) + title_height(artist)).ceil() as u32,
             title,
             artist,
+            strength: (0.82, 0.56),
+            margin: 0,
+        }
+    }
+
+    /// The same sizes, for text over a wallpaper nobody knows.
+    pub fn over_wallpaper(size: (u32, u32)) -> Self {
+        let room = Self::for_screen(size);
+        let margin = (room.title * 0.8).ceil() as u32;
+        Self {
+            width: room.width + 2 * margin,
+            height: room.height + 2 * margin,
+            strength: (1.0, 0.9),
+            margin,
+            ..room
         }
     }
 }
@@ -93,6 +113,7 @@ impl Writer {
         let title = tidy(&words.title);
         let artist = tidy(&words.artist);
         if !(title.is_empty() && artist.is_empty()) {
+            let margin = style.margin as f32;
             let split = title_height(style.title);
             // SAFETY: plain COM calls on live objects that all stay on this thread; every structure
             // passed by reference outlives its call.
@@ -124,21 +145,27 @@ impl Writer {
                         &title,
                         style.title,
                         DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                        TITLE_STRENGTH,
-                        0.0,
+                        style.strength.0,
+                        margin,
                     ),
                     (
                         &artist,
                         style.artist,
                         DWRITE_FONT_WEIGHT_NORMAL,
-                        ARTIST_STRENGTH,
-                        split,
+                        style.strength.1,
+                        margin + split,
                     ),
                 ] {
                     if text.is_empty() {
                         continue;
                     }
-                    let layout = line(&self.writer, text, font, weight, width as f32)?;
+                    let layout = line(
+                        &self.writer,
+                        text,
+                        font,
+                        weight,
+                        width as f32 - 2.0 * margin,
+                    )?;
                     let colour = D2D1_COLOR_F {
                         r: 1.0,
                         g: 1.0,
@@ -146,7 +173,7 @@ impl Writer {
                         a: strength,
                     };
                     let brush = target.CreateSolidColorBrush(&colour, None)?;
-                    let origin = Vector2 { X: 0.0, Y: top };
+                    let origin = Vector2 { X: margin, Y: top };
                     target.DrawTextLayout(origin, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
                 target.EndDraw(None, None)?;
@@ -160,6 +187,37 @@ impl Writer {
             .map(|pixel| pixel[3])
             .collect())
     }
+}
+
+/// Text and the soft edge around it, two bytes a pixel.
+pub fn with_edge(text: &[u8], style: &Style) -> Vec<u8> {
+    let width = style.width as usize;
+    // Three passes of a plain average come close to a true blur.
+    let reach = (style.margin / 5).max(1) as usize;
+    let mut edge: Vec<f32> = text.iter().map(|value| f32::from(*value)).collect();
+    for _ in 0..3 {
+        edge = blurred(&edge, width, reach);
+    }
+    text.iter()
+        .zip(edge)
+        .flat_map(|(text, edge)| [*text, (edge * EDGE_STRENGTH).min(255.0) as u8])
+        .collect()
+}
+
+/// Averages over `2 * reach + 1` pixels in both directions. Beyond the picture is nothing.
+fn blurred(pixels: &[f32], width: usize, reach: usize) -> Vec<f32> {
+    let height = pixels.len() / width;
+    let share = 1.0 / (2 * reach + 1) as f32;
+    let line = |at: usize, length: usize, value: &dyn Fn(usize) -> f32| {
+        let near = at.saturating_sub(reach)..(at + reach + 1).min(length);
+        near.map(value).sum::<f32>() * share
+    };
+    let across: Vec<f32> = (0..pixels.len())
+        .map(|i| line(i % width, width, &|x| pixels[i - i % width + x]))
+        .collect();
+    (0..pixels.len())
+        .map(|i| line(i / width, height, &|y| across[y * width + i % width]))
+        .collect()
 }
 
 /// One line, centred, ending in an ellipsis if it does not fit.
@@ -280,6 +338,36 @@ mod tests {
         let (style, pixels) = draw(" ", "");
         assert_eq!(extent(&style, &pixels), None);
         assert_eq!(pixels.len(), (style.width * style.height) as usize);
+    }
+
+    #[test]
+    fn the_dark_edge_surrounds_the_text_and_fades_out_in_time() {
+        let style = Style::over_wallpaper((1920, 1200));
+        let words = Words {
+            title: "wide words ".repeat(40),
+            artist: "Somebody".into(),
+        };
+        let writer = Writer::new().expect("writer");
+        let text = writer.rasterise(&words, &style).expect("text");
+        let both = with_edge(&text, &style);
+        assert_eq!(both.len(), text.len() * 2);
+        let width = style.width as usize;
+        let strongest = |at: &dyn Fn(usize, usize) -> bool| {
+            let pixels = both.as_chunks::<2>().0.iter().enumerate();
+            let there = pixels.filter(|(i, _)| at(i % width, i / width));
+            there.map(|(_, pixel)| pixel[1]).max()
+        };
+        let last = (width - 1, style.height as usize - 1);
+        let rim = strongest(&|x, y| x == 0 || y == 0 || x == last.0 || y == last.1);
+        assert!(rim < Some(12), "cut off at the rim: {rim:?}");
+        let solid = both
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[0] > 200);
+        assert!(solid.clone().count() > 100);
+        let weakest = solid.map(|pixel| pixel[1]).min();
+        assert!(weakest > Some(90), "{weakest:?}");
     }
 
     #[test]

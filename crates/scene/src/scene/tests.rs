@@ -1,10 +1,19 @@
 use std::time::Duration;
 
+use std::sync::Arc;
+
+use glam::DVec2;
+
+use super::covers::PAPER;
 use super::*;
+use crate::geometry::Fit;
+use crate::layout::text_place;
 use crate::offscreen::Offscreen;
 use crate::rgb9e5;
-use crate::state::State;
+use crate::room::Room;
+use crate::state::{Framing, Picture, SceneKind, State};
 use crate::synthetic;
+use crate::text::Style;
 
 const RED: [u8; 4] = [255, 0, 0, 255];
 const GREEN: [u8; 4] = [0, 255, 0, 255];
@@ -32,7 +41,7 @@ struct Stage {
     scene: RoomScene,
     handle: Handle,
     start: Instant,
-    _folder: synthetic::Folder,
+    folder: synthetic::Folder,
 }
 
 impl Stage {
@@ -49,7 +58,7 @@ impl Stage {
             scene,
             handle,
             start: Instant::now(),
-            _folder: folder,
+            folder,
         }
     }
 
@@ -61,6 +70,42 @@ impl Stage {
             .expect("draw");
         self.screen.finish().expect("no GPU errors");
         next
+    }
+
+    fn look(&self, change: impl FnOnce(&mut Look)) {
+        self.handle.update(|state| change(&mut state.look));
+    }
+
+    /// Draws 60 frames a second from `seconds` on until the wished look is on screen. The loader
+    /// works in real time, so this waits for it. Returns the time after the last frame.
+    fn settle(&mut self, mut seconds: f64) -> f64 {
+        for _ in 0..2000 {
+            self.draw(seconds);
+            seconds += 1.0 / 60.0;
+            if self.scene.shown().is_some_and(|(_, busy)| !busy) {
+                return seconds;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the change never ended");
+    }
+
+    /// Draws until the new room starts to fade in. Returns the time of the first such frame.
+    fn until_fading(&mut self, mut seconds: f64) -> f64 {
+        for _ in 0..2000 {
+            self.draw(seconds);
+            let stage = self.scene.stage.as_ref().expect("prepared");
+            if matches!(stage.change, Change::Fading(..)) {
+                return seconds;
+            }
+            seconds += 1.0 / 60.0;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the new room never came");
+    }
+
+    fn shown(&self) -> &Look {
+        self.scene.shown().expect("prepared").0
     }
 
     /// Red, green, blue at a point given in 0..1 of an area.
@@ -140,16 +185,25 @@ fn the_picture_matches_a_slow_reference() {
         ..State::default()
     };
     let mut stage = Stage::new("reference", synthetic::SIZE, state);
-    let gpu = stage.scene.gpu.as_mut().expect("prepared");
-    gpu.picture = gpu.paper.clone();
+    let gpu = stage.scene.stage.as_mut().expect("prepared");
+    gpu.shown.use_paper_for_the_picture(&gpu.kit);
     stage.draw(0.0);
     let picture = stage.screen.read().expect("read back");
 
     let ink = |colour: [u8; 4]| [0, 1, 2].map(|i| linear(colour[i]) * 0.97 + 0.012);
     let sleeves = [PAPER, PAPER, PAPER, recent[1], recent[0]].map(ink);
-    let masks = stage.room.read_masks(synthetic::SIZE).expect("masks");
-    let bulb = stage.room.bulb * DVec2::new(160.0, 96.0);
-    let radius = stage.room.bulb_radius as f32 * 96.0;
+    let masks = stage
+        .room
+        .read_masks(
+            &Fit::cover(synthetic::SIZE, synthetic::SIZE),
+            synthetic::SIZE,
+        )
+        .expect("masks");
+    let bulb = stage.room.bulb.as_ref().expect("a bulb");
+    let (bulb, radius) = (
+        bulb.centre * DVec2::new(160.0, 96.0),
+        bulb.radius as f32 * 96.0,
+    );
     let mut worst = 0.0f32;
     for (i, (pixel, mask)) in picture
         .as_chunks::<4>()
@@ -167,7 +221,7 @@ fn the_picture_matches_a_slow_reference() {
         let mut print = |colour: [f32; 3], share: f32| {
             light = [0, 1, 2].map(|c| light[c] * (1.0 + (colour[c] - 1.0) * share));
         };
-        // STAND_LIGHT in room.wgsl.
+        // `usual_stand_light` in loader.rs.
         let lit = [2.4, 2.7, 3.1];
         print(
             [0, 1, 2].map(|c| ink(cover)[c] * lit[c]),
@@ -331,4 +385,267 @@ fn text_stays_clear_of_the_turntable_and_the_taskbar() {
         let centred = (middle - f64::from(size.0) / 2.0).abs() < 2.0;
         assert_eq!(centred, under_record, "{size:?}");
     }
+}
+
+fn day() -> Look {
+    Look {
+        scene: SceneKind::Day,
+        ..Look::default()
+    }
+}
+
+/// The made-up room as the day, with other lights and brighter.
+fn add_day(folder: &synthetic::Folder) {
+    let path = folder.add(&day()).join("scene.json");
+    let text = std::fs::read_to_string(&path).expect("scene.json");
+    let text = text
+        .replace("\"left\"", "\"sun_a\"")
+        .replace("\"right\"", "\"sun_b\"")
+        .replace("\"exposure\":0.55", "\"exposure\":2");
+    std::fs::write(&path, text).expect("scene.json");
+}
+
+#[test]
+fn another_scene_fades_in_and_then_looks_as_if_it_had_always_been_there() {
+    let state = State {
+        cover: Some(quarters()),
+        recent: vec![solid([20, 160, 90, 255])],
+        title: "A title".into(),
+        ..State::default()
+    };
+    let mut stage = Stage::new("scene-change", synthetic::SIZE, state.clone());
+    add_day(&stage.folder);
+    assert_eq!(stage.draw(0.0), Next::WhenWoken);
+    let wall = [0.0, 0.0, 1.0, 1.0];
+    let before = stage.pixel(wall, 0.02, 0.05);
+
+    stage.look(|look| *look = day());
+    let start = stage.until_fading(1.0);
+    assert_eq!(stage.pixel(wall, 0.02, 0.05), before, "nothing jumps");
+    assert_eq!(stage.draw(start + 0.25), Next::Vsync);
+    let half = stage.pixel(wall, 0.02, 0.05);
+    assert_eq!(stage.draw(start + 0.51), Next::WhenWoken);
+    assert_eq!(*stage.shown(), day());
+    let after = stage.pixel(wall, 0.02, 0.05);
+    assert!(
+        before[0] < half[0] && half[0] < after[0],
+        "{before:?} {half:?} {after:?}"
+    );
+
+    let mut fresh = Stage::new("scene-fresh", synthetic::SIZE, state);
+    add_day(&fresh.folder);
+    fresh.look(|look| *look = day());
+    fresh.scene.prepare(&fresh.screen.target()).expect("day");
+    fresh.draw(0.0);
+    assert!(stage.screen.read().expect("read") == fresh.screen.read().expect("read"));
+}
+
+#[test]
+fn a_song_can_change_while_the_room_does() {
+    let mut state = State {
+        cover: Some(solid([230, 40, 30, 255])),
+        spinning: true,
+        ..State::default()
+    };
+    let mut stage = Stage::new("both-change", synthetic::SIZE, state.clone());
+    add_day(&stage.folder);
+    stage.draw(0.0);
+    stage.look(|look| *look = day());
+    let start = stage.until_fading(0.1);
+    state.look = day();
+    state.cover = Some(solid([20, 60, 220, 255]));
+    state.spinning = false;
+    stage.handle.set(state);
+    for frame in 1..=120 {
+        stage.draw(start + f64::from(frame) / 60.0);
+    }
+    for area in [synthetic::COVER, synthetic::LABEL] {
+        let [red, _, blue] = stage.pixel(area, 0.5, 0.5);
+        assert!(blue > red);
+    }
+}
+
+#[test]
+fn quick_changes_end_at_the_last_wish() {
+    let mut stage = Stage::new("quick", synthetic::SIZE, State::default());
+    add_day(&stage.folder);
+    stage.draw(0.0);
+    let mut time = 0.1;
+    for i in 0..12 {
+        stage.look(|look| {
+            look.scene = [SceneKind::Day, SceneKind::Evening][i % 2];
+            look.background = i % 3 != 0;
+            look.size = 0.5 + i as f32 / 20.0;
+        });
+        for _ in 0..i {
+            stage.draw(time);
+            time += 1.0 / 60.0;
+        }
+    }
+    let wish = stage.handle.get().look.simplified();
+    let time = stage.settle(time);
+    assert_eq!(*stage.shown(), wish);
+    // Back before anything was drawn: no change at all.
+    stage.look(|look| look.scene = SceneKind::Day);
+    stage.look(|look| *look = wish.clone());
+    assert_eq!(stage.draw(time), Next::WhenWoken);
+}
+
+#[test]
+fn a_room_that_cannot_load_leaves_the_old_one() {
+    let mut stage = Stage::new("broken", synthetic::SIZE, State::default());
+    stage.draw(0.0);
+    let before = stage.screen.read().expect("read");
+    stage.look(|look| *look = day());
+    let time = stage.settle(1.0);
+    assert_eq!(*stage.shown(), Look::default());
+    assert!(before == stage.screen.read().expect("read"));
+    assert_eq!(stage.draw(time), Next::WhenWoken, "no second try");
+
+    // A room that breaks off in the middle is no different.
+    add_day(&stage.folder);
+    let path = stage.folder.assets().join("day/wide/room.bin");
+    let bytes = std::fs::read(&path).expect("room.bin");
+    std::fs::write(&path, &bytes[..bytes.len() - 9]).expect("room.bin");
+    stage.look(|look| *look = Look::default());
+    stage.draw(time);
+    stage.look(|look| *look = day());
+    let time = stage.settle(time + 1.0);
+    assert_eq!(*stage.shown(), Look::default());
+
+    // Another wish after that works, and so does the same one once the files are there.
+    std::fs::write(&path, &bytes).expect("room.bin");
+    stage.look(|look| *look = Look::default());
+    stage.draw(time);
+    stage.look(|look| *look = day());
+    stage.settle(time + 1.0);
+    assert_eq!(*stage.shown(), day());
+}
+
+#[test]
+fn a_missing_room_at_the_start_becomes_the_usual_one() {
+    let state = State {
+        look: day(),
+        ..State::default()
+    };
+    let mut stage = Stage::new("missing-start", synthetic::SIZE, state);
+    assert_eq!(stage.draw(0.0), Next::WhenWoken);
+    assert_eq!(*stage.shown(), Look::default());
+}
+
+#[test]
+fn without_background_only_the_things_and_their_shadow_stay() {
+    let mut state = State {
+        cover: Some(solid([200, 90, 30, 255])),
+        ..State::default()
+    };
+    let mut stage = Stage::new("no-background", synthetic::SIZE, state.clone());
+    stage.draw(0.0);
+    let filled = stage.screen.read().expect("read");
+    state.look.background = false;
+    stage.handle.set(state.clone());
+    let time = stage.settle(1.0);
+    let cut = stage.screen.read().expect("read");
+    let pairs = filled.as_chunks::<4>().0.iter().zip(cut.as_chunks::<4>().0);
+    for (i, (filled, cut)) in (0..).zip(pairs) {
+        let (x, y) = (i % synthetic::SIZE.0, i / synthetic::SIZE.0);
+        match synthetic::cutout(x, y) {
+            [255, ..] => assert_eq!(filled, cut, "{x} {y}"),
+            [_, shadow, ..] => assert_eq!(*cut, [0, 0, 0, shadow], "{x} {y}"),
+        }
+    }
+
+    // At half size everything moves towards the middle of the bottom edge.
+    stage.look(|look| look.size = 0.5);
+    stage.settle(time);
+    let small = stage.screen.read().expect("read");
+    let alpha = |u: f64, v: f64| {
+        let (x, y) = ((u * 160.0) as usize, (v * 96.0) as usize);
+        small[(y * 160 + x) * 4 + 3]
+    };
+    let [left, top, right, bottom] = synthetic::COVER;
+    let middle = ((left + right) / 2.0, (top + bottom) / 2.0);
+    assert_eq!(alpha(0.25 + middle.0 / 2.0, 0.5 + middle.1 / 2.0), 255);
+    assert_eq!(alpha(middle.0, 0.3), 0);
+}
+
+#[test]
+fn text_without_background_has_a_dark_edge() {
+    let state = State {
+        title: "Wide words to read".into(),
+        look: Look {
+            background: false,
+            ..Look::default()
+        },
+        ..State::default()
+    };
+    let size = (640, 400);
+    let mut stage = Stage::new("text-edge", size, state);
+    stage.draw(0.0);
+    let picture = stage.screen.read().expect("read");
+    // Below everything else in the made-up room.
+    let rows = &picture[640 * 4 * 330..];
+    let bright = |pixel: &&[u8; 4]| pixel[1] > 180 && pixel[3] > 200;
+    let dark = |pixel: &&[u8; 4]| pixel[1] < 40 && pixel[3] > 60;
+    let pixels = rows.as_chunks::<4>().0;
+    assert!(pixels.iter().filter(bright).count() > 20);
+    assert!(pixels.iter().filter(dark).count() > 100);
+    assert!(pixels.iter().all(|p| p[..3].iter().all(|c| *c <= p[3])));
+}
+
+#[test]
+fn a_scene_with_only_a_record_works() {
+    let deck = Look {
+        scene: SceneKind::Turntable,
+        framing: Framing::Close,
+        ..Look::default()
+    };
+    let state = State {
+        cover: Some(quarters()),
+        title: "A title".into(),
+        ..State::default()
+    };
+    let mut stage = Stage::new("deck", synthetic::SIZE, state);
+    let room = stage.folder.add(&deck.simplified());
+    let [left, top, right, bottom] = synthetic::LABEL;
+    let text = format!(
+        "{{\"size\":[160,96],\"layers\":[\"key\",\"fill\",\"rim\",\"a\",\"b\"],\"exposure\":0.55,\"quads\":{{\
+         \"label\":[[{left},{top}],[{right},{top}],[{right},{bottom}],[{left},{bottom}]]}}}}"
+    );
+    std::fs::write(room.join("scene.json"), text).expect("scene.json");
+    stage.draw(0.0);
+    stage.look(|look| *look = deck.clone());
+    stage.settle(1.0);
+    assert_eq!(*stage.shown(), deck.simplified());
+    assert_eq!(stage.quarters_of(synthetic::LABEL), "rgbk");
+}
+
+/// The user approved this picture, so nothing may change it by accident. Needs the real files, and
+/// the numbers hold only for the graphics driver and fonts of the development PC:
+/// `cargo test --release -p runout-scene -- --ignored evening`
+#[test]
+#[ignore = "only for the development PC"]
+fn the_approved_evening_stays_as_it_is() {
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let handle = Handle::default();
+    let covers = [[200, 90, 30, 255], [20, 160, 90, 255], [120, 130, 240, 255]];
+    handle.set(State {
+        cover: Some(quarters()),
+        recent: covers.map(solid).to_vec(),
+        title: "Paper Lanterns".into(),
+        artist: "The Quiet Hours".into(),
+        ..State::default()
+    });
+    let screen = Offscreen::new((1920, 1200)).expect("GPU");
+    let mut scene = RoomScene::new(assets, handle);
+    scene.prepare(&screen.target()).expect("prepare");
+    scene
+        .draw(&screen.target(), &screen.view(), Instant::now())
+        .expect("draw");
+    let picture = screen.read().expect("read back");
+    // FNV-1a.
+    let sum = picture.iter().fold(0xcbf2_9ce4_8422_2325_u64, |sum, byte| {
+        (sum ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    assert_eq!(sum, 5_688_641_537_481_771_739);
 }

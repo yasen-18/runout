@@ -20,7 +20,7 @@ pub fn recent(index: usize) -> [f64; 4] {
     [0.7 + shift, 0.5 + shift, 0.85 + shift, 0.75 + shift]
 }
 
-/// An `assets` folder in which only the evening's wide view exists.
+/// An `assets` folder in which only the evening's wide view exists, until `add` copies it.
 pub struct Folder {
     assets: PathBuf,
     room: PathBuf,
@@ -29,6 +29,18 @@ pub struct Folder {
 impl Folder {
     pub fn assets(&self) -> &Path {
         &self.assets
+    }
+
+    /// Makes the same room available for another view, then lets the caller change its files.
+    pub fn add(&self, look: &crate::Look) -> PathBuf {
+        let room = self.assets.join(look.folder());
+        std::fs::create_dir_all(&room).expect("test folder");
+        for file in std::fs::read_dir(&self.room).expect("room") {
+            let file = file.expect("file").path();
+            let name = file.file_name().expect("name");
+            std::fs::copy(&file, room.join(name)).expect("copied");
+        }
+        room
     }
 
     pub fn path(&self) -> &Path {
@@ -71,6 +83,19 @@ pub fn mask(x: u32, y: u32) -> [u8; 4] {
         full(in_label(x, y)),
         full(holds(PICTURE, x, y)),
         top.map_or(0, |i| 40 * (i as u8 + 1)),
+    ]
+}
+
+/// As in cutout.png: the cover, the label and the stack stay, with a shadow under the label.
+pub fn cutout(x: u32, y: u32) -> [u8; 4] {
+    let [cover, label, _, stack] = mask(x, y);
+    let stays = cover > 0 || label > 0 || stack > 0;
+    let below = holds([LABEL[0], LABEL[3], LABEL[2], LABEL[3] + 0.1], x, y);
+    [
+        if stays { 255 } else { 0 },
+        if below { 128 } else { 0 },
+        0,
+        255,
     ]
 }
 
@@ -125,10 +150,13 @@ pub fn folder(name: &str) -> Folder {
         room.extend(value.to_le_bytes());
     }
     let mut masks = Vec::new();
+    let mut cutouts = Vec::new();
     for y in 0..SIZE.1 {
         for x in 0..SIZE.0 {
             let [r, g, b, a] = mask(x, y);
             masks.extend([b, g, r, a]);
+            let [r, g, b, a] = cutout(x, y);
+            cutouts.extend([b, g, r, a]);
         }
     }
     for layer in 0..LIGHTS.len() {
@@ -149,6 +177,7 @@ pub fn folder(name: &str) -> Folder {
     write("room.bin", &room);
     write("tone.bin", &tone_file());
     save_png(&folder.room.join("masks.png"), SIZE, &masks).expect("masks");
+    save_png(&folder.room.join("cutout.png"), SIZE, &cutouts).expect("cutout");
 
     let mut quads = vec![
         format!("\"cover\":{}", corners(COVER)),

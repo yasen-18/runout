@@ -1,4 +1,4 @@
-//! Draws the room to a PNG without a window, with invented covers.
+//! Draws a room to a PNG without a window, with invented covers.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,12 +6,18 @@ use std::time::{Duration, Instant};
 
 use runout_desktop::metrics::Usage;
 use runout_desktop::scene::Scene;
-use runout_scene::image::save_png;
+use runout_scene::image::{decode, save_png};
 use runout_scene::offscreen::Offscreen;
-use runout_scene::{Error, Handle, Picture, RoomScene, State};
+use runout_scene::{Error, Framing, Handle, Look, Picture, RoomScene, SceneKind, State};
 
 const USAGE: &str = "scene-shot [--assets assets] [--out target/proto/scene.png]
   --size 1920x1200   screen size
+  --scene evening    day, evening or turntable
+  --framing wide     wide, mid or close
+  --no-background    only the things; the PNG is see-through
+  --size-factor 1    their size, 0.5 to 1.5
+  --photo FILE       picture for the frame on the wall
+  --no-text          leave out title and artist
   --time 2           seconds after the start
   --change 1.8       change the track at this time
   --recent 5         recent covers
@@ -25,6 +31,8 @@ struct Options {
     assets: PathBuf,
     out: PathBuf,
     size: (u32, u32),
+    look: Look,
+    show_text: bool,
     time: f64,
     change: Option<f64>,
     recent: usize,
@@ -41,6 +49,8 @@ fn options() -> Result<Options, Error> {
         assets: "assets".into(),
         out: "target/proto/scene.png".into(),
         size: (1920, 1200),
+        look: Look::default(),
+        show_text: true,
         time: 2.0,
         change: None,
         recent: 5,
@@ -65,6 +75,29 @@ fn options() -> Result<Options, Error> {
                     return Err("--size is out of range".into());
                 }
             }
+            "--scene" => {
+                options.look.scene = match value()?.as_str() {
+                    "day" => SceneKind::Day,
+                    "evening" => SceneKind::Evening,
+                    "turntable" => SceneKind::Turntable,
+                    other => return Err(format!("no scene {other}").into()),
+                }
+            }
+            "--framing" => {
+                options.look.framing = match value()?.as_str() {
+                    "wide" => Framing::Wide,
+                    "mid" => Framing::Mid,
+                    "close" => Framing::Close,
+                    other => return Err(format!("no framing {other}").into()),
+                }
+            }
+            "--no-background" => options.look.background = false,
+            "--size-factor" => options.look.size = value()?.parse()?,
+            "--photo" => {
+                let file = std::fs::read(value()?)?;
+                options.look.photo = Some(Arc::new(decode(&file, 1600)?));
+            }
+            "--no-text" => options.show_text = false,
             "--time" => options.time = value()?.parse::<f64>()?.clamp(0.0, 600.0),
             "--change" => options.change = Some(value()?.parse()?),
             "--recent" => options.recent = value()?.parse()?,
@@ -146,7 +179,8 @@ fn main() -> Result<(), Error> {
         artist: options.artist.clone(),
         animate: options.animate,
         drift_light: true,
-        ..State::default()
+        look: options.look.clone(),
+        show_text: options.show_text,
     });
 
     let screen = Offscreen::new(options.size)?;
@@ -234,7 +268,17 @@ fn main() -> Result<(), Error> {
     if let Some(folder) = options.out.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    save_png(&options.out, options.size, &screen.read()?)?;
+    let mut pixels = screen.read()?;
+    // PNG wants colours that are not yet multiplied with their alpha.
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        if (1..255).contains(&alpha) {
+            for value in &mut pixel[..3] {
+                *value = (u32::from(*value) * 255 / alpha).min(255) as u8;
+            }
+        }
+    }
+    save_png(&options.out, options.size, &pixels)?;
     println!("{}", options.out.display());
     Ok(())
 }

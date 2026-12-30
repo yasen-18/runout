@@ -13,11 +13,17 @@ struct Room {
     text: vec4f,
     // From pixels to 0..1 on the art: cover, label, picture, recent 0 to 4.
     planes: array<mat3x3f, 8>,
+    // Extra light on the cover on the stand, and 1 if the background is left out.
+    stand: vec4f,
+    // Colour of the text and how dark the edge around it is.
+    ink: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> room: Room;
 @group(0) @binding(1) var layers: texture_2d_array<f32>;
-@group(0) @binding(2) var masks: texture_2d<f32>;
+// Layer 0: what `read_masks` in room.rs gives. Layer 1, only without background: how much of the
+// pixel is one of the things, and how dark their shadow is.
+@group(0) @binding(2) var masks: texture_2d_array<f32>;
 @group(0) @binding(3) var tone_table: texture_3d<f32>;
 @group(0) @binding(4) var tone_sampler: sampler;
 @group(0) @binding(5) var art_sampler: sampler;
@@ -41,10 +47,6 @@ fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
     let corner = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
     return vec4f(corner * 2.0 - 1.0, 0.0, 1.0);
 }
-
-// Extra light on the cover on the stand, which faces away from the lamps and would be hard to make
-// out. Set so that its brightest parts match the reference.
-const STAND_LIGHT = vec3f(2.4, 2.7, 3.1);
 
 struct Spot {
     at: vec2f,
@@ -129,13 +131,23 @@ fn dither(position: vec2f) -> f32 {
 
 fn shade(position: vec2f, mask: vec4f) -> vec4f {
     let pixel = vec2i(position);
+    var things = 1.0;
+    var shadow = 0.0;
+    if room.stand.w > 0.0 {
+        let cut = textureLoad(masks, pixel, 1, 0);
+        things = cut.r;
+        shadow = cut.g;
+        if things == 0.0 {
+            return vec4f(0.0, 0.0, 0.0, shadow);
+        }
+    }
     var light = vec3f(0.0);
     for (var i = 0u; i < u32(room.turn.z); i++) {
         light += textureLoad(layers, pixel, i, 0).rgb * room.weights[i / 4u][i % 4u];
     }
     // The picture areas are white in the room, so the colour there is light times art.
     if mask.r > 0.0 {
-        light *= mix(vec3f(1.0), cover(spot(0u, position)) * STAND_LIGHT, mask.r);
+        light *= mix(vec3f(1.0), cover(spot(0u, position)) * room.stand.rgb, mask.r);
     }
     if mask.g > 0.0 {
         let s = spot(1u, position);
@@ -154,17 +166,18 @@ fn shade(position: vec2f, mask: vec4f) -> vec4f {
         let share = f32((packed - 1u) % 40u + 1u) / 40.0;
         light *= mix(vec3f(1.0), recent(index, spot(3u + index, position)), share);
     }
-    return vec4f(display(light + glow(position)) + dither(position), 1.0);
+    let colour = saturate(display(light + glow(position)) + dither(position));
+    return vec4f(colour * things, things + (1.0 - things) * shadow);
 }
 
 @fragment
 fn fragment_room(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return shade(position.xy, textureLoad(masks, vec2i(position.xy), 0));
+    return shade(position.xy, textureLoad(masks, vec2i(position.xy), 0, 0));
 }
 
 @fragment
 fn fragment_label(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let mask = textureLoad(masks, vec2i(position.xy), 0);
+    let mask = textureLoad(masks, vec2i(position.xy), 0, 0);
     if mask.g == 0.0 {
         discard;
     }
@@ -182,12 +195,13 @@ fn fragment_copy(@builtin(position) position: vec4f) -> @location(0) vec4f {
 
 // ---------------------------------------------------------------- title and artist
 
-// How much of each pixel is text: old words in layer 0, new ones in layer 1.
+// How much of each pixel is text and, over a wallpaper, how much is the soft edge around it.
+// Old words in layer 0, new ones in layer 1.
 @group(0) @binding(1) var words: texture_2d_array<f32>;
 
 @fragment
 fn fragment_text(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = vec2i(position.xy - room.text.xy);
-    let share = mix(textureLoad(words, pixel, 0, 0).r, textureLoad(words, pixel, 1, 0).r, room.fade.z);
-    return vec4f(0.95, 0.80, 0.64, 1.0) * share;
+    let share = mix(textureLoad(words, pixel, 0, 0).rg, textureLoad(words, pixel, 1, 0).rg, room.fade.z);
+    return vec4f(room.ink.rgb * share.r, share.r + (1.0 - share.r) * share.g * room.ink.a);
 }

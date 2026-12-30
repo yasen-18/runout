@@ -21,9 +21,12 @@ const LIGHT_INTERVAL: Duration = Duration::from_millis(83);
 /// Smaller changes of a light than this do not move any pixel by a whole display step.
 const VISIBLE_LIGHT_CHANGE: f32 = 0.002;
 
+/// The sun moves from its first direction to the second and back in this time.
+const SUN_SECONDS: f64 = 96.0;
+
 pub const RECENT: usize = 5;
 
-fn smooth(x: f64) -> f64 {
+pub(crate) fn smooth(x: f64) -> f64 {
     x * x * (3.0 - 2.0 * x)
 }
 
@@ -71,10 +74,19 @@ impl Turn {
     }
 }
 
-/// Slow, slight changes of the lights. All start at 1.
+/// Slow, slight changes of the lights. All start at 1, except for the sun's second direction.
 pub fn light_weight(name: &str, seconds: f64) -> f32 {
     let wave = |size: f64, period: f64| size * (std::f64::consts::TAU * seconds / period).sin();
+    // Two pictures of the same sun, so together they always make one.
+    let first_sun = 0.5 + 0.5 * (std::f64::consts::TAU * seconds / SUN_SECONDS).cos();
     let change = match name {
+        "sun_a" => first_sun - 1.0,
+        "sun_b" => -first_sun,
+        "sky" => wave(0.03, 59.0) + wave(0.015, 37.0),
+        "bounce" => wave(-0.025, 43.0),
+        "key" => wave(0.03, 43.0) + wave(0.015, 27.0),
+        "fill" => wave(-0.03, 61.0),
+        "rim" => wave(0.04, 37.0),
         "left" => wave(0.045, 41.0) + wave(0.02, 67.0),
         "lamp" => wave(-0.035, 23.0) + wave(0.012, 5.3),
         "right" => wave(-0.04, 47.0) + wave(0.02, 29.0),
@@ -82,6 +94,63 @@ pub fn light_weight(name: &str, seconds: f64) -> f32 {
         _ => wave(-0.025, 71.0),
     };
     (1.0 + change) as f32
+}
+
+/// How strong each light of one room is now.
+pub struct Drift {
+    lights: Vec<String>,
+    shown: Vec<f32>,
+    shown_at: Option<Instant>,
+}
+
+impl Drift {
+    pub fn new(lights: &[String], light_clock: f64) -> Self {
+        let mut drift = Self {
+            lights: lights.to_vec(),
+            shown: Vec::new(),
+            shown_at: None,
+        };
+        drift.shown = drift.weights_at(light_clock);
+        drift
+    }
+
+    /// The weights the picture was last drawn with, in the order of the lights.
+    pub fn weights(&self) -> &[f32] {
+        &self.shown
+    }
+
+    /// Weight of the lamp, for its glow.
+    pub fn lamp(&self) -> f32 {
+        let lamp = self.lights.iter().position(|name| name == "lamp");
+        lamp.map_or(1.0, |lamp| self.shown[lamp])
+    }
+
+    /// True if the picture has to be drawn with new weights.
+    pub fn refresh(&mut self, light_clock: f64, now: Instant) -> bool {
+        let too_soon = self
+            .shown_at
+            .is_some_and(|shown| now.saturating_duration_since(shown) < LIGHT_INTERVAL);
+        if too_soon {
+            return false;
+        }
+        let weights = self.weights_at(light_clock);
+        let visible = weights
+            .iter()
+            .zip(&self.shown)
+            .any(|(new, shown)| (new - shown).abs() >= VISIBLE_LIGHT_CHANGE);
+        if visible {
+            self.shown = weights;
+            self.shown_at = Some(now);
+        }
+        visible
+    }
+
+    fn weights_at(&self, light_clock: f64) -> Vec<f32> {
+        self.lights
+            .iter()
+            .map(|name| light_weight(name, light_clock))
+            .collect()
+    }
 }
 
 /// A change from one thing to the next. A new wish waits until the running fade has ended, so
@@ -169,7 +238,6 @@ pub struct Words {
 /// What has to be drawn again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Changes {
-    pub light: bool,
     pub cover: bool,
     pub stack: bool,
     pub words: bool,
@@ -182,40 +250,28 @@ pub struct Motion {
     pub cover: Fade<Art>,
     pub stack: Fade<[Art; RECENT]>,
     pub words: Fade<Words>,
-    lights: Vec<String>,
     /// Runs only while the light drifts, so freezing it never makes it jump.
     light_clock: f64,
-    shown_weights: Vec<f32>,
-    light_shown_at: Option<Instant>,
     /// Time of the last frame. `None` after a rest, which may have lasted any time.
     last: Option<Instant>,
 }
 
 impl Motion {
     /// Starts with everything in place: no fades, record at rest.
-    pub fn new(state: &State, lights: &[String]) -> Self {
+    pub fn new(state: &State) -> Self {
         Self {
             turn: Turn::default(),
             cover: Fade::new(Art(state.cover.clone())),
             stack: Fade::new(stack(&state.recent)),
             words: Fade::new(words(state)),
-            lights: lights.to_vec(),
             light_clock: 0.0,
-            shown_weights: lights.iter().map(|name| light_weight(name, 0.0)).collect(),
-            light_shown_at: None,
             last: None,
         }
     }
 
-    /// The weights the picture was last drawn with. They change only with `Changes::light`.
-    pub fn weights(&self) -> &[f32] {
-        &self.shown_weights
-    }
-
-    /// Weight of the lamp, for its glow.
-    pub fn lamp(&self) -> f32 {
-        let lamp = self.lights.iter().position(|name| name == "lamp");
-        lamp.map_or(1.0, |lamp| self.shown_weights[lamp])
+    /// Seconds, for `Drift`.
+    pub fn light_clock(&self) -> f64 {
+        self.light_clock
     }
 
     pub fn step(&mut self, state: &State, now: Instant) -> Changes {
@@ -241,7 +297,6 @@ impl Motion {
         if state.animate && state.drift_light {
             self.light_clock += elapsed * self.turn.speed();
         }
-        let light = self.refresh_light(now);
 
         let moving = spinning
             || self.turn.speed() > 0.0
@@ -250,39 +305,18 @@ impl Motion {
             || self.words.is_running();
         self.last = moving.then_some(now);
         Changes {
-            light,
             cover: self.cover.take_changed(),
             stack: self.stack.take_changed(),
             words: self.words.take_changed(),
             moving,
         }
     }
-
-    fn refresh_light(&mut self, now: Instant) -> bool {
-        let too_soon = self
-            .light_shown_at
-            .is_some_and(|shown| now.saturating_duration_since(shown) < LIGHT_INTERVAL);
-        if too_soon {
-            return false;
-        }
-        let weights: Vec<f32> = self
-            .lights
-            .iter()
-            .map(|name| light_weight(name, self.light_clock))
-            .collect();
-        let visible = weights
-            .iter()
-            .zip(&self.shown_weights)
-            .any(|(new, shown)| (new - shown).abs() >= VISIBLE_LIGHT_CHANGE);
-        if visible {
-            self.shown_weights = weights;
-            self.light_shown_at = Some(now);
-        }
-        visible
-    }
 }
 
 fn words(state: &State) -> Words {
+    if !state.show_text {
+        return Words::default();
+    }
     Words {
         title: state.title.clone(),
         artist: state.artist.clone(),
@@ -371,8 +405,8 @@ mod tests {
             cover: Some(picture()),
             ..State::default()
         };
-        let mut changing = Motion::new(&state, &lights());
-        let mut steady = Motion::new(&state, &lights());
+        let mut changing = Motion::new(&state);
+        let mut steady = Motion::new(&state);
         run(&mut changing, &state, start, 1.0);
         run(&mut steady, &state, start, 1.0);
         let old = state.clone();
@@ -390,7 +424,7 @@ mod tests {
             cover: Some(old.clone()),
             ..State::default()
         };
-        let mut motion = Motion::new(&state, &lights());
+        let mut motion = Motion::new(&state);
         assert!(!motion.step(&state, start).moving);
 
         state.cover = Some(new.clone());
@@ -420,7 +454,7 @@ mod tests {
     fn quick_skips_finish_the_running_fade_then_show_the_latest() {
         let start = Instant::now();
         let mut state = State::default();
-        let mut motion = Motion::new(&state, &lights());
+        let mut motion = Motion::new(&state);
         let (first, second, third) = (picture(), picture(), picture());
         state.cover = Some(first.clone());
         motion.step(&state, start);
@@ -448,7 +482,7 @@ mod tests {
             spinning: true,
             ..State::default()
         };
-        let mut motion = Motion::new(&state, &lights());
+        let mut motion = Motion::new(&state);
         assert!(run(&mut motion, &state, start, 1.0).moving);
         state.spinning = false;
         let paused = after(start, 1.0);
@@ -470,11 +504,11 @@ mod tests {
             animate: false,
             ..State::default()
         };
-        let mut motion = Motion::new(&state, &lights());
+        let mut motion = Motion::new(&state);
         let changes = run(&mut motion, &state, start, 30.0);
-        assert!(!changes.moving && !changes.light);
+        assert!(!changes.moving);
         assert_eq!(motion.turn.angle(), 0.0);
-        assert_eq!(motion.weights(), [1.0; 5]);
+        assert_eq!(motion.light_clock(), 0.0);
         state.cover = Some(picture());
         assert!(motion.step(&state, after(start, 31.0)).moving);
     }
@@ -486,17 +520,21 @@ mod tests {
             spinning: true,
             ..State::default()
         };
-        let mut motion = Motion::new(&state, &lights());
+        let mut motion = Motion::new(&state);
+        let mut drift = Drift::new(&lights(), motion.light_clock());
+        assert_eq!(drift.weights(), [1.0; 5]);
         motion.step(&state, start);
         let mut redraws = 0;
         for frame in 1..=60 * 60 {
-            let before = motion.weights().to_vec();
-            let changes = motion.step(&state, after(start, f64::from(frame) / 60.0));
-            redraws += u32::from(changes.light);
-            for (old, new) in before.iter().zip(motion.weights()) {
+            let now = after(start, f64::from(frame) / 60.0);
+            let before = drift.weights().to_vec();
+            motion.step(&state, now);
+            let redraw = drift.refresh(motion.light_clock(), now);
+            redraws += u32::from(redraw);
+            for (old, new) in before.iter().zip(drift.weights()) {
                 assert!((new - 1.0).abs() < 0.08);
                 assert!((new - old).abs() < 0.004, "light jumped");
-                assert!(changes.light || old == new);
+                assert!(redraw || old == new);
             }
         }
         assert!((60..=12 * 60).contains(&redraws), "{redraws} in a minute");
@@ -505,8 +543,40 @@ mod tests {
             drift_light: false,
             ..state
         };
-        let first = motion.step(&frozen, after(start, 60.1));
-        assert!(first.moving);
-        assert!(!run(&mut motion, &frozen, after(start, 60.2), 5.0).light);
+        assert!(motion.step(&frozen, after(start, 60.1)).moving);
+        let held = motion.light_clock();
+        run(&mut motion, &frozen, after(start, 60.2), 5.0);
+        assert_eq!(motion.light_clock(), held);
+    }
+
+    #[test]
+    fn the_sun_wanders_between_its_directions_and_keeps_its_strength() {
+        assert_eq!(light_weight("sun_a", 0.0), 1.0);
+        assert_eq!(light_weight("sun_b", 0.0), 0.0);
+        let mut most = 0.0f32;
+        for tenth in 0..2000 {
+            let seconds = f64::from(tenth) / 10.0;
+            let [a, b] = ["sun_a", "sun_b"].map(|name| light_weight(name, seconds));
+            assert!((a + b - 1.0).abs() < 1e-6 && a >= 0.0 && b >= 0.0);
+            let next = light_weight("sun_b", seconds + 1.0 / 12.0);
+            assert!((next - b).abs() < 0.004, "the sun jumped");
+            most = most.max(b);
+        }
+        assert!(most > 0.999);
+    }
+
+    #[test]
+    fn hidden_text_fades_out() {
+        let start = Instant::now();
+        let mut state = State {
+            title: "Tea".into(),
+            ..State::default()
+        };
+        let mut motion = Motion::new(&state);
+        motion.step(&state, start);
+        state.show_text = false;
+        assert!(motion.step(&state, after(start, 1.0)).words);
+        assert_eq!(motion.words.from.title, "Tea");
+        assert_eq!(motion.words.to, Words::default());
     }
 }

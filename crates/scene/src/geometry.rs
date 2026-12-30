@@ -5,7 +5,7 @@ use glam::{DMat3, DVec2, DVec3};
 /// Four corners: top left, top right, bottom right, bottom left, as seen upright on the art.
 pub type Quad = [DVec2; 4];
 
-/// Fills the screen with the room and crops the overhang evenly.
+/// How the room's picture lies on the screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fit {
     /// Screen pixels per source pixel.
@@ -16,6 +16,7 @@ pub struct Fit {
 }
 
 impl Fit {
+    /// Fills the screen with the room and crops the overhang evenly.
     pub fn cover(source: (u32, u32), screen: (u32, u32)) -> Self {
         let source = DVec2::new(f64::from(source.0), f64::from(source.1));
         let screen = DVec2::new(f64::from(screen.0), f64::from(screen.1));
@@ -23,6 +24,20 @@ impl Fit {
         Self {
             scale,
             origin: (source - screen / scale) / 2.0,
+            source,
+        }
+    }
+
+    /// For things without their background: `size` times as high as the screen, on the middle of its
+    /// bottom edge. Cuts nothing off the top or bottom on wide screens.
+    pub fn standing(source: (u32, u32), screen: (u32, u32), size: f64) -> Self {
+        let source = DVec2::new(f64::from(source.0), f64::from(source.1));
+        let screen = DVec2::new(f64::from(screen.0), f64::from(screen.1));
+        let scale = screen.y / source.y * size;
+        let foot = DVec2::new(0.5, 1.0);
+        Self {
+            scale,
+            origin: (source - screen / scale) * foot,
             source,
         }
     }
@@ -44,8 +59,14 @@ impl Fit {
 
 /// The part of a picture to use on a square, as (offset, size) in 0..1: centred, no stretching.
 pub fn square_crop(width: u32, height: u32) -> (DVec2, DVec2) {
+    crop((width, height), 1.0)
+}
+
+/// The same for any shape, given as width divided by height.
+pub fn crop((width, height): (u32, u32), shape: f64) -> (DVec2, DVec2) {
     let size = DVec2::new(f64::from(width), f64::from(height));
-    let part = DVec2::splat(size.min_element()) / size;
+    let wanted = DVec2::new(shape, 1.0);
+    let part = wanted * (size / wanted).min_element() / size;
     ((DVec2::ONE - part) / 2.0, part)
 }
 
@@ -198,11 +219,35 @@ mod tests {
     }
 
     #[test]
+    fn things_without_background_stand_on_the_bottom_edge() {
+        let screen = (1920, 1200);
+        let full = Fit::standing((2560, 1440), screen, 1.0);
+        let filling = Fit::cover((2560, 1440), screen);
+        assert!((full.scale - filling.scale).abs() < 1e-12);
+        assert!((full.origin - filling.origin).length() < 1e-9);
+        for size in [0.5, 0.8, 1.5] {
+            for screen in [(1920, 1200), (3440, 1440)] {
+                let fit = Fit::standing((2560, 1440), screen, size);
+                let foot = fit.place(DVec2::new(0.5, 1.0));
+                let wanted = DVec2::new(f64::from(screen.0) / 2.0, f64::from(screen.1));
+                assert!((foot - wanted).length() < 1e-9);
+                let top = fit.place(DVec2::ZERO).y;
+                assert!((foot.y - top - f64::from(screen.1) * size).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
     fn a_wide_picture_is_cropped_not_squeezed() {
         let (offset, size) = square_crop(400, 200);
         assert_eq!(offset, DVec2::new(0.25, 0.0));
         assert_eq!(size, DVec2::new(0.5, 1.0));
         assert_eq!(square_crop(64, 64), (DVec2::ZERO, DVec2::ONE));
+        let (offset, size) = crop((300, 300), 2.0);
+        assert_eq!(
+            (offset, size),
+            (DVec2::new(0.0, 0.25), DVec2::new(1.0, 0.5))
+        );
     }
 
     #[test]

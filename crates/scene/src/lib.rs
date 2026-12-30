@@ -1,10 +1,13 @@
-//! The live room: a pre-rendered evening scene with covers, a turning label and slow light.
+//! The live rooms: pre-rendered scenes with covers, a turning label and slow light.
 //!
 //! `state` is what callers hand in. `geometry`, `motion`, `resample` and `rgb9e5` are pure.
-//! `scene` draws. Nothing here knows about players or windows.
+//! `loader` reads a room in the background and `scene` draws. Nothing here knows about players or windows.
 
 pub mod geometry;
 pub mod image;
+mod layout;
+mod loader;
+pub mod log;
 pub mod motion;
 pub mod offscreen;
 mod painting;
