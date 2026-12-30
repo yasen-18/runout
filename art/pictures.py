@@ -84,41 +84,57 @@ def thumb(assets):
     image.resize((480, 300), Image.LANCZOS, box=(side, 0, image.width - side, image.height)).save(assets / "thumb.png", optimize=True)
 
 
-def cutout(assets, out):
-    """The things alone, at full size and at 60%, over a plain, a busy and a bright wallpaper of our own."""
-    image = draw_scene(assets, invented())
-    cut = np.asarray(Image.open(assets / "cutout.png")).astype(np.float32) / 255
-    h, w = image.height, image.width
+def wallpapers(w, h):
+    """A calm, a busy and a bright picture to try the things on."""
     ys, xs = np.mgrid[0:h, 0:w]
-    walls = [
+    return [
         np.stack([0.10 + 0.25 * ys / h, 0.2 + 0.3 * ys / h, 0.38 + 0.25 * xs / w], axis=-1),
         np.stack([0.5 + 0.3 * np.sin(xs / w * 40), 0.55 + 0.25 * np.sin(ys / h * 30), 0.5 + 0.2 * np.sin((xs + ys) / w * 25)], axis=-1),
         np.full((h, w, 3), 0.93),
     ]
-    colour = np.asarray(image) / 255 * cut[..., :1]
-    alpha = cut[..., 0] + (1 - cut[..., 0]) * cut[..., 1]
-    premultiplied = Image.frombytes("RGBa", (w, h), np.rint(np.dstack([colour, alpha]) * 255).astype(np.uint8).tobytes())
+
+
+def without_background(assets, art):
+    """The things alone, colour already multiplied by alpha, as the app puts them out."""
+    colour = np.asarray(draw_scene(assets, art)) / 255
+    cut = np.asarray(Image.open(assets / "cutout.png")) / 255
+    things, shadow = cut[..., :1], cut[..., 1:2]
+    pixels = np.dstack([colour * things, things + (1 - things) * shadow])
+    return Image.frombytes("RGBa", (cut.shape[1], cut.shape[0]), np.rint(pixels * 255).astype(np.uint8).tobytes())
+
+
+def put_on(wall, things, size=1.0):
+    """`things` at `size`, standing in the middle of the lower edge, over `wall`."""
+    h, w = wall.shape[:2]
+    small = np.asarray(things.resize((round(w * size), round(h * size)), Image.LANCZOS)) / 255
+    top, left = h - small.shape[0], (w - small.shape[1]) // 2
+    shown = wall.copy()
+    part = shown[top:, left:left + small.shape[1]]
+    part[...] = small[..., :3] + part * (1 - small[..., 3:])
+    return Image.fromarray(np.rint(np.clip(shown, 0, 1) * 255).astype(np.uint8))
+
+
+def cutout(assets, out):
+    """The things alone, at full size and at 60%, on each wallpaper."""
+    things = without_background(assets, invented())
     sheet = Image.new("RGB", (1920, 720))
-    for row, size in enumerate((1.0, 0.6)):
-        for column, wall in enumerate(walls):
-            layer = np.zeros((h, w, 4))
-            small = np.asarray(premultiplied.resize((int(w * size), int(h * size)), Image.LANCZOS)) / 255
-            left = (w - small.shape[1]) // 2
-            layer[h - small.shape[0]:, left:left + small.shape[1]] = small
-            over = layer[..., :3] + wall * (1 - layer[..., 3:])
-            tile = Image.fromarray(np.rint(np.clip(over, 0, 1) * 255).astype(np.uint8)).resize((640, 360), Image.LANCZOS)
-            sheet.paste(tile, (column * 640, row * 360))
+    for column, wall in enumerate(wallpapers(640, 360)):
+        for row, size in enumerate((1.0, 0.6)):
+            sheet.paste(put_on(wall, things, size), (column * 640, row * 360))
     sheet.save(out)
 
 
 def overview(out):
-    """Evening on top, day below, the turntable and three cutouts in the last row."""
+    """Evening on top, day below, then the turntable, and two scenes without their background."""
     art, gap, width = invented(), 6, 636
     height = width * 9 // 16
+    pictures = [draw_scene(ASSETS / folder, art).resize((width, height), Image.LANCZOS) for folder in FOLDERS]
+    calm, _, bright = wallpapers(width, height)
+    pictures.append(put_on(calm, without_background(ASSETS / "turntable", art), 0.8))
+    pictures.append(put_on(bright, without_background(ASSETS / "day/wide", art)))
     sheet = Image.new("RGB", (1920, 3 * height + 2 * gap), "#111")
-    for i, folder in enumerate(FOLDERS):
-        image = draw_scene(ASSETS / folder, art).resize((width, height), Image.LANCZOS)
-        sheet.paste(image, (i % 3 * (width + gap), i // 3 * (height + gap)))
+    for i, picture in enumerate(pictures):
+        sheet.paste(picture, (i % 3 * (width + gap), i // 3 * (height + gap)))
     sheet.save(out)
 
 
