@@ -11,7 +11,6 @@ from materials import material
 from shapes import QUADS
 
 MASKS = ("mask0", "mask1", "mask2")
-EXPOSURE = 0.55
 
 
 def camera(at, lens, shift=0.0, down=0.0):
@@ -26,7 +25,7 @@ def camera(at, lens, shift=0.0, down=0.0):
     bpy.context.scene.camera = ob
 
 
-def settings(height, samples, threads):
+def settings(height, samples, threads, exposure):
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
     scene.cycles.samples = samples
@@ -39,7 +38,7 @@ def settings(height, samples, threads):
     scene.render.resolution_x, scene.render.resolution_y = height * 16 // 9, height
     scene.view_settings.view_transform = "AgX"
     scene.view_settings.look = "AgX - Medium High Contrast"
-    scene.view_settings.exposure = EXPOSURE
+    scene.view_settings.exposure = exposure
     scene.render.dither_intensity = 0
 
 
@@ -49,12 +48,12 @@ def project(at):
     return [p.x, 1 - p.y]
 
 
-def write_geometry(out, groups, bulb=None, corner=None):
+def write_geometry(out, groups, exposure, bulb=None, corner=None):
     """`bulb` is the middle of a glowing bulb and its radius, `corner` a point where desk and wall meet."""
     bpy.context.view_layer.update()
     data = {
         "layers": groups,
-        "exposure": EXPOSURE,
+        "exposure": exposure,
         "quads": {name: [project(face.matrix_world @ Vector(c)) for c in corners]
                   for name, (face, corners) in QUADS.items()},
     }

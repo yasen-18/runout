@@ -21,7 +21,7 @@ const TONE_SIZE: f32 = 48.0;
 const TONE_MIN: f32 = -12.0; // log2, both from the header of tone.bin
 const TONE_MAX: f32 = 5.0;
 
-// light: linear Rec.709. exposure: from scene.json, in stops (0.55).
+// light: linear Rec.709. exposure: from scene.json, in stops (0.55, close 0.9).
 // tone_table: texture_3d<f32>, Rgba8Unorm (not Srgb), 48 texels a side, red along x, green y, blue z.
 // tone_sampler: linear filtering, clamp to edge.
 fn tone(light: vec3f, exposure: f32) -> vec3f {

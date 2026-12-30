@@ -34,6 +34,8 @@ VIEWS = {
     "mid": ((-0.075, -1.3, 0.7), 38.8, -0.4011),
     "close": ((-0.055, -1.05, 0.62), 50.0, -0.6833),
 }
+# Close leaves out the bright wall and lamp, so by night it is exposed a little longer. In stops
+EXPOSURE = 0.9 if (SCENE, VIEW) == ("evening", "close") else 0.55
 # In the nearer mid view stand, stack and lamp stand a little closer to the deck, so that all fit at 16:10
 CLOSER = {"stand": 0.022, "stack": -0.035, "lamp": -0.13} if VIEW == "mid" else {"stand": 0.0, "stack": 0.0, "lamp": 0.0}
 LAMP = Vector((0.6 + CLOSER["lamp"], 0.235, 0))
@@ -136,8 +138,8 @@ def build_turntable():
 bpy.ops.wm.read_factory_settings(use_empty=True)
 OUT.mkdir(parents=True, exist_ok=True)
 ground, kept, dropped, glass, bulb = build_turntable() if SCENE == "turntable" else build_room()
-passes.settings(HEIGHT, SAMPLES, THREADS)
-passes.write_geometry(OUT, GROUPS[SCENE], bulb, None if SCENE == "turntable" else Vector((0, things.WALL_Y, 0)))
+passes.settings(HEIGHT, SAMPLES, THREADS, EXPOSURE)
+passes.write_geometry(OUT, GROUPS[SCENE], EXPOSURE, bulb, None if SCENE == "turntable" else Vector((0, things.WALL_Y, 0)))
 if "light" in PARTS:
     passes.render_light(OUT, GROUPS[SCENE])
 if "cutout" in PARTS:
