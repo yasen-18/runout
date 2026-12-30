@@ -1,0 +1,292 @@
+//! Several players behind one trait, and the choice of which one is shown.
+
+use std::time::Duration;
+
+use crate::track::{PlayState, Snapshot};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceId {
+    Spotifast,
+    /// A Windows media session, by the app ID it reports.
+    MediaSession(String),
+}
+
+impl SourceId {
+    /// Spotifast also publishes a media session, which would otherwise show up as a second player.
+    pub fn is_spotifast_session(&self) -> bool {
+        matches!(self, SourceId::MediaSession(app) if app.to_ascii_lowercase().contains("spotifast"))
+    }
+}
+
+/// The player setting.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Choice {
+    #[default]
+    Auto,
+    Spotifast,
+    /// Any media session.
+    MediaSessions,
+    /// One app's media session, by app ID.
+    App(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Reading {
+    pub source: SourceId,
+    pub snapshot: Snapshot,
+}
+
+/// Sent by a source's worker thread.
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// `readings` may now return something new.
+    Updated,
+    /// Spotifast's command was run.
+    CliCall { took: Duration, outcome: String },
+    /// Something went wrong that the source will retry by itself.
+    Problem(String),
+}
+
+pub trait PlayerSource: Send {
+    /// The latest readings, most relevant first. Never blocks on the player.
+    fn readings(&self) -> Vec<Reading>;
+}
+
+/// Picks the reading to show: an index into `candidates`, given as (source, state).
+///
+/// A manual choice never falls back to another player. Otherwise a playing source beats an idle
+/// one, the current source is kept while it is as good as the others, and Spotifast is preferred.
+pub fn select(
+    choice: &Choice,
+    current: Option<&SourceId>,
+    candidates: &[(&SourceId, PlayState)],
+) -> Option<usize> {
+    let find = |wanted: &dyn Fn(&SourceId, PlayState) -> bool| {
+        candidates.iter().position(|(id, state)| wanted(id, *state))
+    };
+    // Its media session is only a stand-in for when the command line gives nothing.
+    let has_spotifast = find(&|id, _| *id == SourceId::Spotifast).is_some();
+    let allowed = |id: &SourceId| match choice {
+        Choice::Auto => !(has_spotifast && id.is_spotifast_session()),
+        Choice::Spotifast => *id == SourceId::Spotifast,
+        Choice::MediaSessions => matches!(id, SourceId::MediaSession(_)),
+        Choice::App(app) => matches!(id, SourceId::MediaSession(session) if session == app),
+    };
+    let is_current = |id: &SourceId| {
+        current.is_some_and(|current| {
+            id == current || (*id == SourceId::Spotifast && current.is_spotifast_session())
+        })
+    };
+
+    for wanted in [PlayState::Playing, PlayState::Paused] {
+        let ready = |id: &SourceId, state| state == wanted && allowed(id);
+        let best = find(&|id, state| ready(id, state) && is_current(id))
+            .or_else(|| find(&|id, state| ready(id, state) && *id == SourceId::Spotifast))
+            .or_else(|| find(&ready));
+        if best.is_some() {
+            return best;
+        }
+    }
+    None
+}
+
+/// Combines the sources into the one reading to show.
+pub struct Players {
+    sources: Vec<Box<dyn PlayerSource>>,
+    choice: Choice,
+    current: Option<Reading>,
+}
+
+impl Players {
+    pub fn new(sources: Vec<Box<dyn PlayerSource>>, choice: Choice) -> Self {
+        Self {
+            sources,
+            choice,
+            current: None,
+        }
+    }
+
+    pub fn set_choice(&mut self, choice: Choice) {
+        self.choice = choice;
+    }
+
+    pub fn current(&self) -> Option<&Reading> {
+        self.current.as_ref()
+    }
+
+    /// Takes in the latest readings. Returns true if what should be shown has changed; the
+    /// stored position is corrected either way.
+    pub fn refresh(&mut self) -> bool {
+        let mut readings: Vec<Reading> = self.sources.iter().flat_map(|s| s.readings()).collect();
+        let candidates: Vec<_> = readings
+            .iter()
+            .map(|reading| (&reading.source, reading.snapshot.state))
+            .collect();
+        let previous = self.current.take();
+        let previous_source = previous.as_ref().map(|reading| &reading.source);
+        let chosen = select(&self.choice, previous_source, &candidates);
+        self.current = chosen.map(|index| readings.swap_remove(index));
+
+        match (&self.current, &previous) {
+            (Some(new), Some(old)) => {
+                new.source != old.source || new.snapshot.differs_from(&old.snapshot)
+            }
+            (None, None) => false,
+            _ => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use super::*;
+    use PlayState::{Paused, Playing, Stopped};
+
+    fn app(name: &str) -> SourceId {
+        SourceId::MediaSession(name.into())
+    }
+
+    fn pick(
+        choice: Choice,
+        current: Option<SourceId>,
+        candidates: &[(SourceId, PlayState)],
+    ) -> Option<SourceId> {
+        let borrowed: Vec<_> = candidates.iter().map(|(id, state)| (id, *state)).collect();
+        select(&choice, current.as_ref(), &borrowed).map(|index| candidates[index].0.clone())
+    }
+
+    #[test]
+    fn a_playing_source_beats_an_idle_one() {
+        let candidates = [(SourceId::Spotifast, Paused), (app("Music"), Playing)];
+        assert_eq!(pick(Choice::Auto, None, &candidates), Some(app("Music")));
+        let current = Some(SourceId::Spotifast);
+        assert_eq!(pick(Choice::Auto, current, &candidates), Some(app("Music")));
+    }
+
+    #[test]
+    fn the_current_source_is_kept_when_several_play() {
+        let candidates = [
+            (SourceId::Spotifast, Playing),
+            (app("A"), Playing),
+            (app("B"), Playing),
+        ];
+        assert_eq!(
+            pick(Choice::Auto, Some(app("B")), &candidates),
+            Some(app("B"))
+        );
+        assert_eq!(
+            pick(Choice::Auto, None, &candidates),
+            Some(SourceId::Spotifast)
+        );
+    }
+
+    #[test]
+    fn stopping_one_player_leaves_the_other() {
+        let candidates = [(SourceId::Spotifast, Stopped), (app("A"), Playing)];
+        assert_eq!(
+            pick(Choice::Auto, Some(app("A")), &candidates),
+            Some(app("A"))
+        );
+        assert_eq!(
+            pick(Choice::Auto, Some(SourceId::Spotifast), &candidates),
+            Some(app("A"))
+        );
+        let paused = [(SourceId::Spotifast, Stopped), (app("A"), Paused)];
+        assert_eq!(
+            pick(Choice::Auto, Some(SourceId::Spotifast), &paused),
+            Some(app("A"))
+        );
+    }
+
+    #[test]
+    fn pausing_everything_keeps_the_last_source() {
+        let candidates = [(SourceId::Spotifast, Paused), (app("A"), Paused)];
+        assert_eq!(
+            pick(Choice::Auto, Some(app("A")), &candidates),
+            Some(app("A"))
+        );
+    }
+
+    #[test]
+    fn spotifast_wins_over_its_own_session() {
+        let own = app("Spotifast.exe");
+        let both = [(own.clone(), Playing), (SourceId::Spotifast, Playing)];
+        let current = Some(own.clone());
+        assert_eq!(
+            pick(Choice::Auto, current, &both),
+            Some(SourceId::Spotifast)
+        );
+        // A stale session must not contradict the command line either.
+        let stale = [(own.clone(), Playing), (SourceId::Spotifast, Stopped)];
+        assert_eq!(pick(Choice::Auto, None, &stale), None);
+        let alone = [(own.clone(), Playing)];
+        assert_eq!(pick(Choice::Auto, None, &alone), Some(own));
+    }
+
+    #[test]
+    fn taking_over_from_its_own_session_counts_as_current() {
+        let candidates = [(app("A"), Playing), (SourceId::Spotifast, Playing)];
+        let current = Some(app("spotifast"));
+        assert_eq!(
+            pick(Choice::Auto, current, &candidates),
+            Some(SourceId::Spotifast)
+        );
+    }
+
+    #[test]
+    fn a_manual_choice_wins_and_never_falls_back() {
+        let candidates = [(SourceId::Spotifast, Paused), (app("A"), Playing)];
+        assert_eq!(
+            pick(Choice::Spotifast, Some(app("A")), &candidates),
+            Some(SourceId::Spotifast)
+        );
+        assert_eq!(
+            pick(Choice::MediaSessions, None, &candidates),
+            Some(app("A"))
+        );
+        assert_eq!(
+            pick(Choice::App("A".into()), None, &candidates),
+            Some(app("A"))
+        );
+        assert_eq!(pick(Choice::App("B".into()), None, &candidates), None);
+    }
+
+    struct Scripted(Arc<Mutex<Vec<Reading>>>);
+
+    impl PlayerSource for Scripted {
+        fn readings(&self) -> Vec<Reading> {
+            self.0.lock().expect("test lock").clone()
+        }
+    }
+
+    #[test]
+    fn refresh_reports_only_real_changes() {
+        let script = Arc::new(Mutex::new(Vec::new()));
+        let mut players = Players::new(vec![Box::new(Scripted(script.clone()))], Choice::Auto);
+        assert!(!players.refresh());
+
+        let start = Instant::now();
+        let play = |seconds| Reading {
+            source: SourceId::Spotifast,
+            snapshot: Snapshot {
+                state: Playing,
+                position: Duration::from_secs(seconds),
+                ..Snapshot::stopped(start + Duration::from_secs(seconds))
+            },
+        };
+        *script.lock().expect("test lock") = vec![play(1)];
+        assert!(players.refresh());
+        *script.lock().expect("test lock") = vec![play(2)];
+        assert!(!players.refresh());
+        assert_eq!(
+            players.current().map(|r| r.snapshot.position.as_secs()),
+            Some(2)
+        );
+        script.lock().expect("test lock").clear();
+        assert!(players.refresh());
+        assert!(players.current().is_none());
+    }
+}

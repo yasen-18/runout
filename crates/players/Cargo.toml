@@ -6,3 +6,9 @@ publish.workspace = true
 
 [dependencies]
 windows.workspace = true
+
+# Stands in for spotifast.exe in the tests; never shipped.
+[[bin]]
+name = "fake-spotifast"
+path = "tests/fake/spotifast.rs"
+test = false
