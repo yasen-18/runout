@@ -8,12 +8,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child as Process, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use runout_desktop::disc::Disc;
 use runout_desktop::geometry::Rect;
 use runout_desktop::render::{self, Error, SurfaceMode};
-use runout_desktop::session::{Options, Session, Target};
+use runout_desktop::session::{Options, Place, Session};
 use runout_desktop::tree::{AttachPlan, Layout, WindowId};
 use runout_desktop::watch::Watcher;
 use runout_desktop::{explore, win};
@@ -148,7 +149,11 @@ fn check_snapshot() -> Result<String, Error> {
     let size = (960, 600);
     let image = Image {
         size,
-        pixels: render::snapshot(size, 0.5, SurfaceMode::Visual)?,
+        pixels: render::snapshot(
+            &mut Disc::new(SurfaceMode::Visual, 0.5),
+            size,
+            Instant::now(),
+        )?,
     };
     image.save("target/proto/disc-transparent.bmp")?;
     let (corner, hole) = (image.at(2, 2), image.at(480, 300));
@@ -162,7 +167,7 @@ fn check_snapshot() -> Result<String, Error> {
 
 fn window_options(helper: &Helper, mode: SurfaceMode) -> Options {
     Options {
-        target: Target::Window(
+        place: Place::Window(
             AttachPlan {
                 layout: Layout::ProgmanWithWorker,
                 parent: helper.windows[0],
@@ -176,6 +181,13 @@ fn window_options(helper: &Helper, mode: SurfaceMode) -> Options {
     }
 }
 
+fn start(helper: &Helper, mode: SurfaceMode) -> Result<Session, Error> {
+    Session::start(
+        window_options(helper, mode),
+        Arc::new(move |_, _| Box::new(Disc::new(mode, 0.0))),
+    )
+}
+
 fn soon(seconds: f32) -> Instant {
     Instant::now() + Duration::from_secs_f32(seconds)
 }
@@ -186,8 +198,8 @@ fn drew(session: &Session, frames: u64) -> bool {
 
 fn check_composition(mode: SurfaceMode) -> Result<String, Error> {
     let helper = Helper::start()?;
-    let mut session = Session::start(window_options(&helper, mode))?;
-    session.run_until(soon(2.0), |session| drew(session, 20))?;
+    let mut session = start(&helper, mode)?;
+    session.run_until(soon(2.0), |session| drew(session, 20));
     if !drew(&session, 20) {
         return Err("fewer than 20 frames in 2 s".into());
     }
@@ -226,7 +238,7 @@ fn check_composition(mode: SurfaceMode) -> Result<String, Error> {
     if mode == SurfaceMode::Visual {
         let before: u64 = session.controls().map(|control| control.frames()).sum();
         session.controls().for_each(|control| control.lose_device());
-        session.run_until(soon(2.0), |session| drew(session, before + 20))?;
+        session.run_until(soon(2.0), |session| drew(session, before + 20));
         if !drew(&session, before + 20) {
             return Err("no frames after losing the GPU device".into());
         }
@@ -239,8 +251,8 @@ fn check_composition(mode: SurfaceMode) -> Result<String, Error> {
 
 fn check_lost_parent(kill: bool) -> Result<String, Error> {
     let mut helper = Helper::start()?;
-    let mut session = Session::start(window_options(&helper, SurfaceMode::Visual))?;
-    session.run_until(soon(2.0), |session| drew(session, 5))?;
+    let mut session = start(&helper, SurfaceMode::Visual)?;
+    session.run_until(soon(2.0), |session| drew(session, 5));
     let controls: Vec<_> = session.controls().cloned().collect();
 
     let start = Instant::now();
@@ -250,13 +262,13 @@ fn check_lost_parent(kill: bool) -> Result<String, Error> {
         helper.send("close")?;
     }
     let lost = || controls.iter().all(|control| control.window_lost());
-    session.run_until(soon(1.5), |_| lost())?;
+    session.run_until(soon(1.5), |_| lost());
     if !lost() {
         return Err("our window was not reported as destroyed".into());
     }
     let noticed = start.elapsed();
     // Long enough for the session to try re-attaching to the missing parent at least once.
-    session.run_until(soon(0.5), |_| false)?;
+    session.run_until(soon(0.5), |_| false);
     Ok(format!("noticed in {} ms, no crash", noticed.as_millis()))
 }
 
@@ -269,6 +281,7 @@ fn check_coverage() -> Result<String, Error> {
         move |covered| {
             let _ = sender.send(covered[0]);
         },
+        |error| println!("coverage watcher: {error}"),
     )?;
     let wait_for = |step: &str, wanted: bool| -> Result<u128, Error> {
         let start = Instant::now();

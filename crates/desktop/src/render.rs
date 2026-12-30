@@ -1,20 +1,19 @@
-//! Draws the spinning test disc with wgpu on its own thread.
+//! Runs a scene with wgpu on its own thread and brings its frames to the screen.
 
 use std::num::NonZeroIsize;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
 };
 
+use crate::control::Control;
+use crate::scene::{Next, Scene, Target};
 use crate::tree::WindowId;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
-
-/// 33 1/3 turns a minute.
-const RADIANS_PER_SECOND: f64 = 100.0 / 3.0 / 60.0 * std::f64::consts::TAU;
 
 /// Display-space colour format. An sRGB format would encode after premultiplying, which the
 /// desktop compositor does not expect.
@@ -32,104 +31,6 @@ pub enum SurfaceMode {
     Visual,
     /// Swap chain on a WS_EX_LAYERED window. Kept to document what it can and cannot do.
     Layered,
-}
-
-/// Lets other threads pause or stop a render thread. Safe to call from a window procedure:
-/// the lock is only ever held for a few instructions.
-#[derive(Default)]
-pub struct Control {
-    state: Mutex<State>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct State {
-    stop: bool,
-    window_lost: bool,
-    hold: bool,
-    lose_device: bool,
-    frames: u64,
-}
-
-impl Control {
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn update(&self, change: impl FnOnce(&mut State)) {
-        change(&mut self.lock());
-        self.changed.notify_all();
-    }
-
-    pub fn stop(&self) {
-        self.update(|state| state.stop = true);
-    }
-
-    /// The window is gone, so nothing may be presented to it any more.
-    pub fn mark_window_lost(&self) {
-        self.update(|state| {
-            state.window_lost = true;
-            state.stop = true;
-        });
-    }
-
-    pub fn hold(&self, hold: bool) {
-        self.update(|state| state.hold = hold);
-    }
-
-    /// Test hook: destroy the GPU device to exercise recovery.
-    pub fn lose_device(&self) {
-        self.update(|state| state.lose_device = true);
-    }
-
-    pub fn is_stopped(&self) -> bool {
-        self.lock().stop
-    }
-
-    pub fn window_lost(&self) -> bool {
-        self.lock().window_lost
-    }
-
-    pub fn frames(&self) -> u64 {
-        self.lock().frames
-    }
-
-    /// Blocks while held. Returns false when the thread should end.
-    fn wait_until_drawable(&self) -> bool {
-        let mut state = self.lock();
-        while state.hold && !state.stop {
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        !state.stop
-    }
-
-    /// Sleeps, but wakes at once when told to stop.
-    fn pause(&self, time: Duration) {
-        let state = self.lock();
-        let _ = self
-            .changed
-            .wait_timeout_while(state, time, |state| !state.stop);
-    }
-}
-
-/// Record angle driven by elapsed time, never by frame count.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Spin {
-    angle: f64,
-}
-
-impl Spin {
-    pub fn advance(&mut self, elapsed: Duration) {
-        self.angle = (self.angle + RADIANS_PER_SECOND * elapsed.as_secs_f64())
-            .rem_euclid(std::f64::consts::TAU);
-    }
-
-    pub fn angle(&self) -> f32 {
-        self.angle as f32
-    }
 }
 
 /// `CurrentSurfaceTexture` without its payload, so the decision below can be tested.
@@ -169,40 +70,39 @@ pub fn next_step(acquired: Acquired, device_lost: bool) -> Step {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct SceneUniform {
-    size: [f32; 2],
-    centre: [f32; 2],
-    radius: f32,
-    angle: f32,
-    padding: [f32; 2],
-}
+/// Errors wgpu reports to a callback instead of returning them.
+#[derive(Clone, Default)]
+struct GpuErrors(Arc<Mutex<(u32, String)>>);
 
-impl SceneUniform {
-    fn new(size: (u32, u32), angle: f32) -> Self {
-        let (width, height) = (size.0 as f32, size.1 as f32);
-        Self {
-            size: [width, height],
-            centre: [width / 2.0, height / 2.0],
-            radius: width.min(height) * 0.3,
-            angle,
-            padding: [0.0; 2],
+impl GpuErrors {
+    fn record(&self, error: &wgpu::Error) {
+        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *seen = (seen.0 + 1, error.to_string());
+    }
+
+    fn count(&self) -> u32 {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).0
+    }
+
+    /// Fails if there were errors after `count` was taken.
+    fn check_since(&self, count: u32) -> Result<(), String> {
+        let seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.0 == count {
+            Ok(())
+        } else {
+            Err(format!("gpu error: {}", seen.1))
         }
     }
 }
 
-/// Device and pipeline. Rebuilt from scratch if the device is lost.
+/// The device. Rebuilt from scratch if it is lost.
 struct Gpu {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
-    uniforms: wgpu::Buffer,
-    bindings: wgpu::BindGroup,
     device_lost: Arc<AtomicBool>,
-    errors: Arc<AtomicU32>,
+    errors: GpuErrors,
 }
 
 impl Gpu {
@@ -238,65 +138,15 @@ impl Gpu {
         device.set_device_lost_callback(move |_, _| lost_flag.store(true, Ordering::Release));
 
         // The default handler panics; a window vanishing mid-frame must not do that.
-        let errors = Arc::new(AtomicU32::new(0));
-        let error_count = errors.clone();
-        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-            if error_count.fetch_add(1, Ordering::AcqRel) == 0 {
-                eprintln!("gpu error: {error}");
-            }
-        }));
+        let errors = GpuErrors::default();
+        let recorder = errors.clone();
+        device.on_uncaptured_error(Arc::new(move |error| recorder.record(&error)));
 
-        let shader = device.create_shader_module(wgpu::include_wgsl!("disc.wgsl"));
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("disc"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vertex"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fragment"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: FORMAT,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene"),
-            size: size_of::<SceneUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scene"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniforms.as_entire_binding(),
-            }],
-        });
         Ok(Self {
             instance,
             adapter,
             device,
             queue,
-            pipeline,
-            uniforms,
-            bindings,
             device_lost,
             errors,
         })
@@ -306,33 +156,19 @@ impl Gpu {
         self.device_lost.load(Ordering::Acquire)
     }
 
-    fn draw(&self, target: &wgpu::Texture, angle: f32, background: wgpu::Color) {
-        let scene = SceneUniform::new((target.width(), target.height()), angle);
-        self.queue
-            .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&scene));
-        let view = target.create_view(&Default::default());
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("disc"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(background),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bindings, &[]);
-        pass.draw(0..4, 0..1);
-        drop(pass);
-        self.queue.submit([encoder.finish()]);
+    fn target(&self, size: (u32, u32)) -> Target<'_> {
+        Target {
+            device: &self.device,
+            queue: &self.queue,
+            format: FORMAT,
+            size,
+        }
+    }
+
+    fn prepare(&self, scene: &mut dyn Scene, size: (u32, u32)) -> Result<(), String> {
+        let errors = self.errors.count();
+        scene.prepare(&self.target(size))?;
+        self.errors.check_since(errors)
     }
 
     fn surface(
@@ -373,6 +209,7 @@ impl Gpu {
         if !offered.alpha_modes.contains(&alpha_mode) || !offered.formats.contains(&FORMAT) {
             return Err(format!("surface offers only {:?}", offered.alpha_modes).into());
         }
+        let errors = self.errors.count();
         surface.configure(
             &self.device,
             &wgpu::SurfaceConfiguration {
@@ -387,19 +224,8 @@ impl Gpu {
                 view_formats: vec![],
             },
         );
-        Ok(())
-    }
-}
-
-fn background(mode: SurfaceMode) -> wgpu::Color {
-    match mode {
-        SurfaceMode::Visual => wgpu::Color::TRANSPARENT,
-        SurfaceMode::Opaque | SurfaceMode::Layered => wgpu::Color {
-            r: 0.17,
-            g: 0.20,
-            b: 0.24,
-            a: 1.0,
-        },
+        // Using a surface that failed to configure panics inside wgpu.
+        Ok(self.errors.check_since(errors)?)
     }
 }
 
@@ -418,33 +244,36 @@ pub struct FrameStats {
     pub longest: Duration,
 }
 
-/// Runs until `control` says stop. Returns an error if drawing cannot continue.
+/// A frame that never arrives is retried this often, so that a sleeping scene is not left blank.
+const RETRY: Duration = Duration::from_millis(100);
+
+/// Runs `scene` until `control` says stop. Returns an error if drawing cannot continue.
 pub fn run(
     window: WindowId,
     size: (u32, u32),
     mode: SurfaceMode,
     control: &Control,
+    scene: &mut dyn Scene,
     mut on_second: impl FnMut(FrameStats),
 ) -> Result<Report, Error> {
     let mut gpu = Gpu::new(mode)?;
     let mut surface = Some(gpu.surface(window, size, mode)?);
+    gpu.prepare(scene, size)?;
     let mut report = Report::default();
-    let mut spin = Spin::default();
     let mut failures = 0;
-    let mut previous = Instant::now();
-    let mut second = (previous, 0u32, Duration::ZERO);
+    let mut next = Next::Vsync;
+    let mut timing = Timing::new(Instant::now());
 
     loop {
         let waiting_since = Instant::now();
-        if !control.wait_until_drawable() {
+        if !control.wait_until_due(next) {
             break;
         }
-        if waiting_since.elapsed() > Duration::from_millis(50) {
-            // Resume from where the record was, and keep the pause out of the statistics.
-            previous = Instant::now();
-            second = (previous, 0, Duration::ZERO);
+        if waiting_since.elapsed() > Duration::from_millis(500) {
+            // Keep the pause out of the statistics.
+            timing = Timing::new(Instant::now());
         }
-        if std::mem::take(&mut control.lock().lose_device) {
+        if control.take_lose_device() {
             gpu.device.destroy();
         }
 
@@ -467,32 +296,33 @@ pub fn run(
         }
         let step = next_step(kind, gpu.is_lost());
 
+        // Until a frame has reached the screen, keep trying, whatever the scene asked for.
+        next = Next::Vsync;
         if let (Step::Draw | Step::DrawThenReconfigure, Some(frame)) = (step, frame) {
             let now = Instant::now();
-            let elapsed = now - previous;
-            previous = now;
-            spin.advance(elapsed);
-
-            let errors_before = gpu.errors.load(Ordering::Acquire);
-            gpu.draw(&frame.texture, spin.angle(), background(mode));
+            let errors = gpu.errors.count();
+            let view = frame.texture.create_view(&Default::default());
+            let wanted = scene.draw(&gpu.target(size), &view, now)?;
             gpu.queue.present(frame);
-            if gpu.errors.load(Ordering::Acquire) == errors_before {
-                failures = 0;
-                report.frames += 1;
-                control.lock().frames += 1;
-            } else {
-                failures += 1;
+            match gpu.errors.check_since(errors) {
+                Ok(()) => {
+                    failures = 0;
+                    report.frames += 1;
+                    control.count_frame(now);
+                    if step == Step::Draw {
+                        next = wanted;
+                    }
+                }
+                Err(error) => {
+                    failures += 1;
+                    if failures > MAX_FAILURES {
+                        return Err(error.into());
+                    }
+                    next = Next::At(now + RETRY);
+                }
             }
-
-            second.1 += 1;
-            second.2 = second.2.max(elapsed);
-            let span = now - second.0;
-            if span >= Duration::from_secs(1) {
-                on_second(FrameStats {
-                    fps: f64::from(second.1) / span.as_secs_f64(),
-                    longest: second.2,
-                });
-                second = (now, 0, Duration::ZERO);
+            if let Some(stats) = timing.frame(now) {
+                on_second(stats);
             }
         } else {
             failures += 1;
@@ -504,7 +334,7 @@ pub fn run(
         }
         match step {
             Step::Draw | Step::TryAgain => {}
-            Step::WaitThenTryAgain => control.pause(Duration::from_millis(100)),
+            Step::WaitThenTryAgain => control.pause(RETRY),
             Step::DrawThenReconfigure | Step::Reconfigure => {
                 if let Some(surface) = &surface {
                     gpu.configure(surface, size, mode)?;
@@ -528,6 +358,7 @@ pub fn run(
                 }
                 gpu = Gpu::new(mode)?;
                 surface = Some(gpu.surface(window, size, mode)?);
+                gpu.prepare(scene, size)?;
                 report.device_recoveries += 1;
             }
         }
@@ -536,9 +367,45 @@ pub fn run(
     Ok(report)
 }
 
-/// Draws one frame off screen and returns it as BGRA rows, top first.
-pub fn snapshot(size: (u32, u32), angle: f32, mode: SurfaceMode) -> Result<Vec<u8>, Error> {
-    let gpu = Gpu::new(mode)?;
+/// Collects frame times into one `FrameStats` a second.
+struct Timing {
+    since: Instant,
+    previous: Instant,
+    frames: u32,
+    longest: Duration,
+}
+
+impl Timing {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            previous: now,
+            frames: 0,
+            longest: Duration::ZERO,
+        }
+    }
+
+    fn frame(&mut self, now: Instant) -> Option<FrameStats> {
+        self.frames += 1;
+        self.longest = self.longest.max(now - self.previous);
+        self.previous = now;
+        let span = now - self.since;
+        if span < Duration::from_secs(1) {
+            return None;
+        }
+        let stats = FrameStats {
+            fps: f64::from(self.frames) / span.as_secs_f64(),
+            longest: self.longest,
+        };
+        *self = Self::new(now);
+        Some(stats)
+    }
+}
+
+/// Draws one frame of a scene off screen and returns it as BGRA rows, top first.
+pub fn snapshot(scene: &mut dyn Scene, size: (u32, u32), now: Instant) -> Result<Vec<u8>, Error> {
+    let gpu = Gpu::new(SurfaceMode::Visual)?;
+    gpu.prepare(scene, size)?;
     let extent = wgpu::Extent3d {
         width: size.0,
         height: size.1,
@@ -555,7 +422,10 @@ pub fn snapshot(size: (u32, u32), angle: f32, mode: SurfaceMode) -> Result<Vec<u
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    gpu.draw(&texture, angle, background(mode));
+    let errors = gpu.errors.count();
+    let view = texture.create_view(&Default::default());
+    scene.draw(&gpu.target(size), &view, now)?;
+    gpu.errors.check_since(errors)?;
 
     let row = size.0 * 4;
     let padded_row = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -601,21 +471,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spin_does_not_depend_on_frame_rate() {
-        let mut fast = Spin::default();
-        let mut slow = Spin::default();
-        for _ in 0..1000 {
-            fast.advance(Duration::from_millis(1));
-        }
-        for _ in 0..10 {
-            slow.advance(Duration::from_millis(100));
-        }
-        assert!((fast.angle() - slow.angle()).abs() < 1e-4);
-        // 33 1/3 rpm is 200 degrees a second.
-        assert!((fast.angle().to_degrees() - 200.0).abs() < 0.01);
-    }
-
-    #[test]
     fn every_acquire_result_has_a_step() {
         assert_eq!(next_step(Acquired::Success, false), Step::Draw);
         assert_eq!(
@@ -637,15 +492,5 @@ mod tests {
         for acquired in [Acquired::Success, Acquired::Lost, Acquired::Validation] {
             assert_eq!(next_step(acquired, true), Step::RecreateDevice);
         }
-    }
-
-    #[test]
-    fn stopping_releases_a_held_renderer() {
-        let control = Arc::new(Control::default());
-        control.hold(true);
-        let waiting = control.clone();
-        let thread = std::thread::spawn(move || waiting.wait_until_drawable());
-        control.stop();
-        assert!(!thread.join().expect("waiting thread"));
     }
 }

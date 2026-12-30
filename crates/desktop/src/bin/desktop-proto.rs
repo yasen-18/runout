@@ -1,10 +1,12 @@
 //! Draws a spinning test disc behind the desktop icons for a few seconds, then cleans up.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use runout_desktop::disc::Disc;
 use runout_desktop::metrics::Usage;
 use runout_desktop::render::{Error, SurfaceMode};
-use runout_desktop::session::{Options, Session, Target};
+use runout_desktop::session::{Options, Place, Session};
 use runout_desktop::{explore, tree, win};
 
 const HELP: &str = "desktop-proto [--seconds N] [--transparent | --layered] [--fps-log]
@@ -21,7 +23,7 @@ fn parse() -> Result<Arguments, Error> {
     let mut parsed = Arguments {
         seconds: 10,
         options: Options {
-            target: Target::Desktop,
+            place: Place::Desktop,
             mode: SurfaceMode::Opaque,
             pause_when_covered: true,
             log_fps: false,
@@ -74,11 +76,15 @@ fn run(arguments: &Arguments) -> Result<(), Error> {
         "before attaching: {:.0} MB private",
         Usage::now().private_bytes as f64 / 1e6
     );
-    let mut session = Session::start(arguments.options)?;
+    let mode = arguments.options.mode;
+    let mut session = Session::start(
+        arguments.options,
+        Arc::new(move |_, _| Box::new(Disc::new(mode, 0.0))),
+    )?;
 
     // Skip start-up, which costs far more than steady drawing.
-    let settled = (start + Duration::from_secs(2)).min(deadline);
-    session.run_until(settled, |_| false)?;
+    let settled = (start + Duration::from_secs(3)).min(deadline);
+    session.run_until(settled, |_| false);
     if arguments.fake_display_change {
         session.listener().pretend_display_change();
     }
@@ -87,7 +93,7 @@ fn run(arguments: &Arguments) -> Result<(), Error> {
     }
     let before = Usage::now();
     let frames_before: u64 = session.controls().map(|control| control.frames()).sum();
-    session.run_until(deadline, |_| false)?;
+    session.run_until(deadline, |_| false);
     let after = Usage::now();
     let frames: u64 = session.controls().map(|control| control.frames()).sum();
     println!(
@@ -98,7 +104,10 @@ fn run(arguments: &Arguments) -> Result<(), Error> {
         after.working_set as f64 / 1e6,
         session.rebuilds
     );
-    Ok(())
+    match session.last_problem() {
+        Some(problem) if !session.is_attached() => Err(problem.into()),
+        _ => Ok(()),
+    }
 }
 
 /// A hang must not leave a window on the user's desktop. Ending the process destroys them all.

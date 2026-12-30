@@ -40,6 +40,16 @@ pub fn read_desktop() -> Desktop {
     }
 }
 
+/// Direct children of a window with their classes, topmost first.
+pub fn children(parent: WindowId) -> Vec<(WindowId, String)> {
+    // SAFETY: a stale handle returns an error.
+    let first = unsafe { GetWindow(hwnd(parent), GW_CHILD) }.ok();
+    siblings_from(first)
+        .into_iter()
+        .map(|child| (id(child), win::class_name(child)))
+        .collect()
+}
+
 fn siblings_from(first: Option<HWND>) -> Vec<HWND> {
     std::iter::successors(first, |window| {
         // SAFETY: a handle that has since been destroyed returns an error, ending the walk.

@@ -14,7 +14,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetWindowLongPtrW, HTTRANSPARENT, HWND_TOP, KillTimer, LWA_ALPHA, MA_NOACTIVATE, PostMessageW,
-    RegisterClassW, RegisterWindowMessageW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    RegisterClassW, RegisterWindowMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WM_APP,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DPICHANGED_BEFOREPARENT, WM_ERASEBKGND, WM_MOUSEACTIVATE,
     WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD,
@@ -23,9 +23,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, Result, w};
 
+use crate::control::Control;
 use crate::explore;
 use crate::geometry::Rect;
-use crate::render::{Control, SurfaceMode};
+use crate::render::SurfaceMode;
 use crate::tree::{AttachPlan, WindowId};
 
 pub const CHILD_CLASS: PCWSTR = w!("RunoutWallpaper");
@@ -34,8 +35,17 @@ const LISTENER_CLASS: PCWSTR = w!("RunoutListener");
 const WM_CHILD_LOST: u32 = WM_APP + 1;
 const WM_CHILD_DPI: u32 = WM_APP + 2;
 const WM_RENDERER_FAILED: u32 = WM_APP + 3;
+const WM_WATCHER_FAILED: u32 = WM_APP + 4;
+const WM_ORDER_CHANGED: u32 = WM_APP + 5;
 
 const REBUILD_TIMER: usize = 1;
+const ORDER_TIMER: usize = 2;
+
+/// Explorer moves several windows at once; look when it has finished.
+const ORDER_SETTLE_MS: u32 = 200;
+
+pub const EXPLORER_RESTARTED: &str = "Explorer restarted";
+pub const WATCHER_FAILED: &str = "coverage watcher stopped";
 
 /// Display changes arrive in bursts, and Explorer needs a moment after a restart.
 const SETTLE_MS: u32 = 300;
@@ -88,6 +98,7 @@ struct ListenerState {
     taskbar_created: u32,
     waiting: Cell<Option<&'static str>>,
     due: Cell<Option<&'static str>>,
+    order_due: Cell<bool>,
 }
 
 impl Listener {
@@ -98,6 +109,7 @@ impl Listener {
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             waiting: Cell::new(None),
             due: Cell::new(None),
+            order_due: Cell::new(false),
         });
         // SAFETY: `state` is boxed, so its address stays valid until `Drop` destroys the window.
         let window = unsafe {
@@ -135,6 +147,19 @@ impl Listener {
     pub fn schedule(&self, reason: &'static str, delay_ms: u32) {
         schedule(self.window, &self.state, reason, delay_ms);
     }
+
+    /// Drops rebuild requests made so far, because a rebuild is about to answer them all.
+    pub fn forget_requests(&self) {
+        // SAFETY: stops our own timer; it is fine if none is running.
+        let _ = unsafe { KillTimer(Some(self.window), REBUILD_TIMER) };
+        self.state.waiting.set(None);
+        self.state.due.set(None);
+    }
+
+    /// True once after the windows around ours may have changed places.
+    pub fn take_order_due(&self) -> bool {
+        self.state.order_due.take()
+    }
 }
 
 impl Drop for Listener {
@@ -171,6 +196,14 @@ impl ListenerHandle {
         self.post(WM_RENDERER_FAILED);
     }
 
+    pub fn watcher_failed(self) {
+        self.post(WM_WATCHER_FAILED);
+    }
+
+    pub fn order_changed(self) {
+        self.post(WM_ORDER_CHANGED);
+    }
+
     /// Test hook: what Windows sends when a monitor changes, sent only to our own window.
     pub fn pretend_display_change(self) {
         self.post(WM_DISPLAYCHANGE);
@@ -197,7 +230,8 @@ unsafe extern "system" fn listener_procedure(
             WM_DPICHANGED | WM_CHILD_DPI => Some("DPI change"),
             WM_CHILD_LOST => Some("wallpaper window destroyed"),
             WM_RENDERER_FAILED => Some("renderer stopped"),
-            _ if message == state.taskbar_created => Some("Explorer restarted"),
+            WM_WATCHER_FAILED => Some(WATCHER_FAILED),
+            _ if message == state.taskbar_created => Some(EXPLORER_RESTARTED),
             _ => None,
         };
         if let Some(reason) = reason {
@@ -207,6 +241,15 @@ unsafe extern "system" fn listener_procedure(
             // SAFETY: stops our own timer.
             let _ = unsafe { KillTimer(Some(window), REBUILD_TIMER) };
             state.due.set(state.waiting.take());
+        }
+        if message == WM_ORDER_CHANGED {
+            // SAFETY: restarting a timer of our own window; it only posts WM_TIMER.
+            unsafe { SetTimer(Some(window), ORDER_TIMER, ORDER_SETTLE_MS, None) };
+        }
+        if message == WM_TIMER && wparam.0 == ORDER_TIMER {
+            // SAFETY: stops our own timer.
+            let _ = unsafe { KillTimer(Some(window), ORDER_TIMER) };
+            state.order_due.set(true);
         }
     }
     // SAFETY: forwards the original arguments.
@@ -295,6 +338,22 @@ impl Child {
     pub fn id(&self) -> WindowId {
         explore::id(self.window)
     }
+
+    /// Moves the window directly below `sibling`, or to the top.
+    pub fn place_below(&self, sibling: Option<WindowId>) -> Result<()> {
+        // SAFETY: our own window; a stale handle on either side returns an error.
+        unsafe {
+            SetWindowPos(
+                self.window,
+                Some(sibling.map_or(HWND_TOP, explore::hwnd)),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        }
+    }
 }
 
 impl Drop for Child {
@@ -344,9 +403,7 @@ unsafe extern "system" fn child_procedure(
             if !state.is_null() {
                 // SAFETY: `state` came from Box::into_raw and nothing else owns it.
                 let state = unsafe { Box::from_raw(state) };
-                let expected = state.control.is_stopped();
-                state.control.mark_window_lost();
-                if !expected {
+                if state.control.mark_window_lost() {
                     state.listener.post(WM_CHILD_LOST);
                 }
             }

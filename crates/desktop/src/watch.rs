@@ -6,11 +6,8 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -57,44 +54,73 @@ pub struct Counters {
     pub check_nanos: AtomicU64,
 }
 
+/// Agrees between the two threads on when to end, however late the watching one starts.
+#[derive(Default)]
+struct Ending {
+    /// Set once the thread can receive messages.
+    thread_id: Option<u32>,
+    wanted: bool,
+}
+
 pub struct Watcher {
-    thread_id: u32,
-    thread: Option<JoinHandle<()>>,
+    ending: Arc<Mutex<Ending>>,
     pub counters: Arc<Counters>,
 }
 
 impl Watcher {
-    /// Calls `on_change` with one flag per monitor, once at the start and then on every change.
+    /// Returns at once: the caller shares input handling with Explorer and must not wait.
+    ///
+    /// Calls `on_change` with one flag per monitor, once at the start and then on every change,
+    /// or `on_failure` if watching is impossible.
     /// `only_process` limits the check to one process's windows; the self-test uses it.
     pub fn start(
         monitors: Vec<Rect>,
         only_process: Option<u32>,
         on_change: impl FnMut(&[bool]) + Send + 'static,
+        on_failure: impl FnOnce(Error) + Send + 'static,
+    ) -> Result<Self, Error> {
+        Self::start_after(|| {}, monitors, only_process, on_change, on_failure)
+    }
+
+    /// `delay` runs first on the new thread; the test uses it to play a busy PC.
+    fn start_after(
+        delay: impl FnOnce() + Send + 'static,
+        monitors: Vec<Rect>,
+        only_process: Option<u32>,
+        on_change: impl FnMut(&[bool]) + Send + 'static,
+        on_failure: impl FnOnce(Error) + Send + 'static,
     ) -> Result<Self, Error> {
         let counters = Arc::new(Counters::default());
-        let thread_counters = counters.clone();
-        let (ready, started) = mpsc::channel();
-        let thread = std::thread::Builder::new()
+        let ending = Arc::new(Mutex::new(Ending::default()));
+        let (thread_counters, thread_ending) = (counters.clone(), ending.clone());
+        std::thread::Builder::new()
             .name("coverage".into())
-            .spawn(move || watch(&monitors, only_process, on_change, &thread_counters, &ready))?;
-        let thread_id = started.recv_timeout(Duration::from_secs(5))??;
-        Ok(Self {
-            thread_id,
-            thread: Some(thread),
-            counters,
-        })
+            .spawn(move || {
+                delay();
+                let watching = watch(
+                    &monitors,
+                    only_process,
+                    on_change,
+                    &thread_counters,
+                    &thread_ending,
+                );
+                if let Err(error) = watching {
+                    on_failure(error.into());
+                }
+            })?;
+        Ok(Self { ending, counters })
     }
 }
 
 impl Drop for Watcher {
+    /// Does not wait: the thread removes its own hooks and ends.
     fn drop(&mut self) {
-        // SAFETY: posts a message without pointers; the thread made its queue before reporting
-        // ready, so the message cannot be lost.
-        let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            eprintln!("coverage thread panicked");
+        let mut ending = self.ending.lock().unwrap_or_else(PoisonError::into_inner);
+        ending.wanted = true;
+        if let Some(thread_id) = ending.thread_id {
+            // SAFETY: posts a message without pointers. The thread clears its id under this
+            // lock before ending, so the id cannot belong to another thread by now.
+            let _ = unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
         }
     }
 }
@@ -171,23 +197,35 @@ unsafe extern "system" fn on_event(
 fn watch(
     monitors: &[Rect],
     only_process: Option<u32>,
-    mut on_change: impl FnMut(&[bool]),
+    on_change: impl FnMut(&[bool]),
     counters: &Counters,
-    ready: &mpsc::Sender<Result<u32, Error>>,
-) {
+    ending: &Mutex<Ending>,
+) -> windows::core::Result<()> {
+    let ending = || ending.lock().unwrap_or_else(PoisonError::into_inner);
     let mut message = MSG::default();
     // SAFETY: peeking creates this thread's message queue; `message` is a valid out-parameter.
     let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE) };
-    let _hooks = match Hooks::install() {
-        Ok(hooks) => hooks,
-        Err(error) => {
-            let _ = ready.send(Err(error.into()));
-            return;
+    {
+        let mut ending = ending();
+        if ending.wanted {
+            return Ok(());
         }
-    };
-    // SAFETY: no arguments.
-    let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+        // SAFETY: no arguments.
+        ending.thread_id = Some(unsafe { GetCurrentThreadId() });
+    }
+    let result = Hooks::install().map(|_hooks| follow(monitors, only_process, on_change, counters));
+    ending().thread_id = None;
+    result
+}
 
+/// Checks after every burst of window events until told to quit.
+fn follow(
+    monitors: &[Rect],
+    only_process: Option<u32>,
+    mut on_change: impl FnMut(&[bool]),
+    counters: &Counters,
+) {
+    let mut message = MSG::default();
     let check = || {
         let start = std::time::Instant::now();
         let windows = read_windows(only_process);
@@ -307,4 +345,55 @@ fn dwm_attribute<T: Default>(window: HWND, attribute: DWMWINDOWATTRIBUTE) -> Opt
     }
     .ok()
     .map(|()| value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_slow_start_blocks_nobody_and_can_be_cancelled() {
+        let (sender, changes) = mpsc::channel();
+        let begun = Instant::now();
+        let watcher = Watcher::start_after(
+            || std::thread::sleep(Duration::from_millis(1000)),
+            vec![Rect::new(0, 0, 10, 10)],
+            Some(0),
+            move |_| {
+                let _ = sender.send(());
+            },
+            |error| panic!("{error}"),
+        )
+        .expect("start");
+        drop(watcher);
+        assert!(begun.elapsed() < Duration::from_millis(500));
+        // The thread drops its sender when it ends, and must not have looked at anything.
+        assert_eq!(
+            changes.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn a_running_watcher_ends_when_dropped() {
+        let (sender, changes) = mpsc::channel();
+        let watcher = Watcher::start(
+            vec![Rect::new(0, 0, 10, 10)],
+            Some(0),
+            move |covered| {
+                let _ = sender.send(covered.to_vec());
+            },
+            |error| panic!("{error}"),
+        )
+        .expect("start");
+        let first = changes.recv_timeout(Duration::from_secs(5));
+        assert_eq!(first, Ok(vec![false]));
+        drop(watcher);
+        assert_eq!(
+            changes.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
 }

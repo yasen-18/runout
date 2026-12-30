@@ -99,6 +99,62 @@ pub fn plan(desktop: &Desktop) -> Result<AttachPlan, PlanError> {
     }
 }
 
+/// Plans from repeated looks at the desktop, because Explorer builds its wallpaper window some
+/// time after answering the request for it. Attaching before that could leave ours hidden.
+///
+/// `wait` pauses between looks and returns false when time is up; the last look then decides.
+pub fn plan_when_settled(
+    mut look: impl FnMut() -> Desktop,
+    mut wait: impl FnMut() -> bool,
+) -> Result<AttachPlan, PlanError> {
+    loop {
+        let plan = plan(&look());
+        let settled = plan
+            .as_ref()
+            .is_ok_and(|plan| plan.layout != Layout::ProgmanWithoutWorker);
+        if settled || !wait() {
+            return plan;
+        }
+    }
+}
+
+/// Where one of our windows stands among its siblings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    Right,
+    /// Explorer's wallpaper window is above ours.
+    Covered,
+    AboveIcons,
+    /// Our window or the icons are no longer there.
+    Missing,
+}
+
+/// `siblings` are the parent's children, topmost first, with their classes.
+pub fn order(
+    siblings: &[(WindowId, String)],
+    insert_after: Option<WindowId>,
+    ours: WindowId,
+) -> Order {
+    let position = |id| siblings.iter().position(|sibling| sibling.0 == id);
+    let Some(our_index) = position(ours) else {
+        return Order::Missing;
+    };
+    match insert_after.map(position) {
+        Some(None) => return Order::Missing,
+        Some(Some(icon_index)) if icon_index > our_index => return Order::AboveIcons,
+        _ => {}
+    }
+    // Other programs' windows are left alone: moving above them could start an endless contest.
+    if siblings[..our_index]
+        .iter()
+        .any(|(_, class)| class == WORKER)
+    {
+        Order::Covered
+    } else {
+        Order::Right
+    }
+}
+
 fn plan_inside_progman(
     progman: &Node,
     icon_index: usize,
@@ -243,6 +299,50 @@ mod tests {
                 insert_after: Some(WindowId(2)),
             })
         );
+    }
+
+    #[test]
+    fn waits_for_a_late_worker() {
+        let icons = || node(2, ICON_VIEW, vec![]);
+        let mut looks = vec![
+            desktop(vec![new_progman(vec![icons(), node(3, WORKER, vec![])])]),
+            desktop(vec![new_progman(vec![icons()])]),
+            desktop(vec![new_progman(vec![icons()])]),
+        ];
+        let plan = plan_when_settled(|| looks.pop().expect("a look"), || true);
+        assert_eq!(plan.map(|p| p.layout), Ok(Layout::ProgmanWithWorker));
+
+        // Without one, the layout as it is has to do.
+        let mut waits = 3;
+        let plan = plan_when_settled(
+            || desktop(vec![new_progman(vec![icons()])]),
+            || {
+                waits -= 1;
+                waits > 0
+            },
+        );
+        assert_eq!(plan.map(|p| p.layout), Ok(Layout::ProgmanWithoutWorker));
+        assert_eq!(waits, 0);
+    }
+
+    #[test]
+    fn notices_every_wrong_order() {
+        let siblings = |classes: &[(isize, &str)]| -> Vec<(WindowId, String)> {
+            classes
+                .iter()
+                .map(|(id, class)| (WindowId(*id), (*class).to_owned()))
+                .collect()
+        };
+        let (icons, ours) = ((2, ICON_VIEW), (9, "RunoutWallpaper"));
+        let check =
+            |classes: &[(isize, &str)]| order(&siblings(classes), Some(WindowId(2)), WindowId(9));
+        assert_eq!(check(&[icons, ours, (3, WORKER)]), Order::Right);
+        assert_eq!(check(&[icons, (8, "Other"), ours]), Order::Right);
+        assert_eq!(check(&[icons, (3, WORKER), ours]), Order::Covered);
+        assert_eq!(check(&[ours, icons, (3, WORKER)]), Order::AboveIcons);
+        assert_eq!(check(&[icons, (3, WORKER)]), Order::Missing);
+        assert_eq!(check(&[ours, (3, WORKER)]), Order::Missing);
+        assert_eq!(order(&siblings(&[ours]), None, WindowId(9)), Order::Right);
     }
 
     #[test]
