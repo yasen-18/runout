@@ -461,6 +461,10 @@ pub fn run(
             wgpu::CurrentSurfaceTexture::Lost => (Acquired::Lost, None),
             wgpu::CurrentSurfaceTexture::Validation => (Acquired::Validation, None),
         };
+        if frame.is_none() {
+            // Device loss is only reported while polling, and a failed acquire may be its symptom.
+            let _ = gpu.device.poll(wgpu::PollType::Poll);
+        }
         let step = next_step(kind, gpu.is_lost());
 
         if let (Step::Draw | Step::DrawThenReconfigure, Some(frame)) = (step, frame) {
