@@ -1,6 +1,6 @@
 //! Snows on the real desktop for a few seconds, then reports what it cost.
 //!
-//! `snow-proto [--seconds N] [--flakes N] [--log] [--draw-covered] [--still]`
+//! `snow-proto [--seconds N] [--flakes N] [--log] [--measure] [--still]`
 
 use runout_snow::layer::{SnowLayer, State, Timing};
 use runout_snow::overlay::{OwnedWindow, module, register_class};
@@ -24,8 +24,8 @@ struct Options {
     seconds: f32,
     flakes: usize,
     log: bool,
-    /// Keep drawing even if windows hide the whole desktop, so that the cost can still be measured.
-    draw_covered: bool,
+    /// Do the full work for the two test windows and the taskbar even if other windows cover the desktop.
+    measure: bool,
     /// Leave the two test windows where they are.
     still: bool,
 }
@@ -35,7 +35,7 @@ fn options() -> Result<Options, Box<dyn Error>> {
         seconds: 10.0,
         flakes: 2000,
         log: false,
-        draw_covered: false,
+        measure: false,
         still: false,
     };
     let mut arguments = std::env::args().skip(1);
@@ -45,7 +45,7 @@ fn options() -> Result<Options, Box<dyn Error>> {
             "--seconds" => options.seconds = value()?.parse::<f32>()?.clamp(1.0, 60.0),
             "--flakes" => options.flakes = value()?.parse::<usize>()?.clamp(1, 20_000),
             "--log" => options.log = true,
-            "--draw-covered" => options.draw_covered = true,
+            "--measure" => options.measure = true,
             "--still" => options.still = true,
             _ => return Err(format!("unknown option {argument}").into()),
         }
@@ -63,7 +63,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         TestWindow::open(&monitor, [0.12, 0.45, 0.26, 0.22])?,
         TestWindow::open(&monitor, [0.55, 0.30, 0.30, 0.25])?,
     ];
-    let mut layer = SnowLayer::new(monitor, options.flakes, 2026, options.draw_covered)?;
+    let rehearsal = options.measure.then(|| {
+        landing
+            .iter()
+            .map(|test| test.window.handle())
+            .chain(taskbar())
+            .map(|window| window.0 as isize)
+            .collect()
+    });
+    let mut layer = SnowLayer::new(monitor, options.flakes, 2026, rehearsal)?;
     println!(
         "monitor {}x{} at {:.0}%, adapter {}, {} flakes, ready in {:.0} ms",
         monitor.rect.width(),
@@ -75,7 +83,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     let started = Instant::now();
-    let cpu_before = usage::cpu_time()?;
+    let mut used = [StateUse::default(); 2];
     let length = Duration::from_secs_f32(options.seconds);
     let mut next_line = Duration::ZERO;
     let mut last_state = None;
@@ -90,7 +98,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             landing[0].slide(progress)?;
             landing[1].widen(progress)?;
         }
+        let before = (
+            Instant::now(),
+            usage::cpu_time()?,
+            usage::thread_cpu_time()?,
+        );
         layer.tick(length - elapsed)?;
+        let share = &mut used[usize::from(layer.state() == State::Snowing)];
+        share.wall += before.0.elapsed();
+        share.cpu += usage::cpu_time()?.saturating_sub(before.1);
+        share.own_thread += usage::thread_cpu_time()?.saturating_sub(before.2);
 
         if last_state != Some(layer.state()) {
             println!("{:5.2}s {:?}", elapsed.as_secs_f32(), layer.state());
@@ -121,21 +138,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let wall = started.elapsed().as_secs_f64();
-    let cpu = (usage::cpu_time()? - cpu_before).as_secs_f64();
-    let processors = std::thread::available_parallelism()?.get();
     let stats = layer.stats;
     println!(
-        "ran {wall:.2} s, {} frames ({:.1} fps), {} events",
+        "ran {wall:.2} s, {} frames, {} events, memory {} MB",
         stats.frames,
-        stats.frames as f64 / wall,
-        layer.events_received()
-    );
-    println!(
-        "own CPU {:.0} ms = {:.2}% of all {processors} processors, memory {} MB",
-        cpu * 1000.0,
-        cpu / wall / processors as f64 * 100.0,
+        layer.events_received(),
         usage::memory()? / 1_000_000
     );
+    used[0].print("idle", 0);
+    used[1].print("snowing", stats.frames);
     for (name, timing) in [
         ("step", stats.steps),
         ("scan", stats.scans),
@@ -165,7 +176,37 @@ fn main() -> Result<(), Box<dyn Error>> {
         "picture {}: {drawn} pixels drawn, {drawn_inside_windows} of them inside windows",
         path.display()
     );
+    if let Some(pixels) = layer.rehearsal_picture()? {
+        let path = Path::new("target/proto/snow-rehearsal.bmp");
+        bmp::write(path, width, height, &pixels)?;
+    }
     Ok(())
+}
+
+/// Time and processor use while the overlay was in one kind of state.
+#[derive(Clone, Copy, Default)]
+struct StateUse {
+    wall: Duration,
+    cpu: Duration,
+    own_thread: Duration,
+}
+
+impl StateUse {
+    fn print(&self, name: &str, frames: u32) {
+        let wall = self.wall.as_secs_f64();
+        if wall < 0.1 {
+            println!("{name}: hardly any time");
+            return;
+        }
+        let processors = std::thread::available_parallelism().map_or(1, |count| count.get());
+        println!(
+            "{name}: {wall:.2} s at {:.1} fps, CPU {:.0} ms ({:.0} ms on our thread) = {:.2}% of all {processors} processors",
+            f64::from(frames) / wall,
+            self.cpu.as_secs_f64() * 1000.0,
+            self.own_thread.as_secs_f64() * 1000.0,
+            self.cpu.as_secs_f64() / wall / processors as f64 * 100.0
+        );
+    }
 }
 
 fn print_timing(name: &str, timing: &Timing) {
@@ -191,14 +232,19 @@ fn check_desktop_untouched(monitor: &Monitor, overlay: HWND) {
             hits += u32::from(unsafe { WindowFromPoint(point) } == overlay);
         }
     }
-    // SAFETY: only reads the taskbar's style; the class name is a static string.
-    let taskbar_on_top = unsafe {
-        FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
-            .is_ok_and(|bar| GetWindowLongPtrW(bar, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0)
-    };
+    let taskbar_on_top = taskbar().is_some_and(|bar| {
+        // SAFETY: only reads the window's style.
+        let ex_style = unsafe { GetWindowLongPtrW(bar, GWL_EXSTYLE) } as u32;
+        ex_style & WS_EX_TOPMOST.0 != 0
+    });
     println!(
         "overlay catches the pointer at {hits} of 81 points, taskbar on top: {taskbar_on_top}"
     );
+}
+
+fn taskbar() -> Option<HWND> {
+    // SAFETY: only looks a window up; the class name is a static string.
+    unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()
 }
 
 /// A plain window for snow to land on.

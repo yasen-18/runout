@@ -52,7 +52,8 @@ pub struct Scanner {
     handles: Vec<HWND>,
     /// Front to back.
     pub windows: Vec<WindowInfo>,
-    /// The active window fills the whole monitor.
+    /// The active window fills the whole monitor without being an ordinary maximised one, which does the same
+    /// when the taskbar hides itself.
     pub full_screen: bool,
 }
 
@@ -78,7 +79,9 @@ impl Scanner {
             if info.rect.intersect(&monitor.rect).is_empty() {
                 continue;
             }
-            self.full_screen |= handle == active && info.rect.encloses(&monitor.rect);
+            if handle == active && info.rect.encloses(&monitor.rect) {
+                self.full_screen = !is_maximised(handle);
+            }
             self.windows.push(info);
         }
         Ok(())
@@ -114,9 +117,7 @@ fn inspect(window: HWND, scale: f32) -> Option<WindowInfo> {
     if kind == Kind::Desktop {
         return None;
     }
-    // SAFETY: only reads, and accepts a window that has just been closed.
-    let maximised = unsafe { IsZoomed(window) }.as_bool();
-    let rounded = kind == Kind::Framed && !maximised;
+    let rounded = kind == Kind::Framed && !is_maximised(window);
     Some(WindowInfo {
         id: window.0 as isize,
         rect,
@@ -146,6 +147,11 @@ fn window_kind(class: &str, style: u32) -> Kind {
 fn is_click_through(ex_style: u32) -> bool {
     let both = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
     ex_style & both == both
+}
+
+fn is_maximised(window: HWND) -> bool {
+    // SAFETY: only reads, and accepts a window that has just been closed.
+    unsafe { IsZoomed(window) }.as_bool()
 }
 
 fn is_cloaked(window: HWND) -> bool {

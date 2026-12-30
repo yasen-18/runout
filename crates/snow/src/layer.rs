@@ -17,6 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 /// Some windows reach their final state just after their last event, so one more look follows.
 const SETTLE: Duration = Duration::from_millis(150);
+/// While hidden, reacting this much later is invisible and saves most of the work.
+const HIDDEN_SCAN_GAP: Duration = Duration::from_millis(200);
 /// Longer gaps are treated as a pause rather than caught up.
 const MOST_STEPS_PER_FRAME: u32 = 4;
 /// Frames for which the space ahead of a moving window stays clear.
@@ -38,10 +40,10 @@ impl State {
     }
 }
 
-fn choose_state(full_screen: bool, covered: bool, menu_open: bool, draw_covered: bool) -> State {
+fn choose_state(full_screen: bool, covered: bool, menu_open: bool, rehearsing: bool) -> State {
     if full_screen {
         State::FullScreen
-    } else if covered && !draw_covered {
+    } else if covered && !rehearsing {
         State::Covered
     } else if menu_open {
         State::MenuOpen
@@ -96,8 +98,11 @@ pub struct SnowLayer {
     unspent: f32,
     settle_at: Option<Instant>,
     needs_draw: bool,
-    /// Keeps drawing while the desktop is covered, for measuring. Everything is still cleared from windows.
-    draw_covered: bool,
+    changed: bool,
+    last_scan: Instant,
+    /// If set, snow behaves as if only these windows existed and is drawn even while the desktop is covered, so
+    /// the full cost can be measured. It is still cleared from every real window.
+    rehearsal: Option<Vec<isize>>,
     state: State,
     pub stats: Stats,
 }
@@ -107,7 +112,7 @@ impl SnowLayer {
         monitor: Monitor,
         flakes: usize,
         seed: u64,
-        draw_covered: bool,
+        rehearsal: Option<Vec<isize>>,
     ) -> Result<Self, Box<dyn Error>> {
         // Listening starts before the first look, so no change can fall between them.
         let events = WindowEvents::install()?;
@@ -134,7 +139,9 @@ impl SnowLayer {
             unspent: 0.0,
             settle_at: None,
             needs_draw: true,
-            draw_covered,
+            changed: false,
+            last_scan: Instant::now(),
+            rehearsal,
             state: State::Covered,
             stats: Stats::default(),
         };
@@ -170,7 +177,7 @@ impl SnowLayer {
             self.scanner.full_screen,
             self.layout.desktop_is_covered(),
             self.events.menu_is_open(),
-            self.draw_covered,
+            self.rehearsal.is_some(),
         );
         self.overlay.set_shown(!self.state.hides_overlay());
 
@@ -185,16 +192,20 @@ impl SnowLayer {
         }
         self.last_frame = None;
         self.pointer = None;
-        let settle = self
-            .settle_at
-            .map(|at| at.saturating_duration_since(Instant::now()));
+        let now = Instant::now();
+        let next_scan = if self.changed {
+            Some(self.last_scan + HIDDEN_SCAN_GAP)
+        } else {
+            self.settle_at
+        };
+        let until_scan = next_scan.map(|at| at.saturating_duration_since(now));
         // Menus are checked for having vanished without an event; hidden snow needs no such check.
         let longest = if self.state == State::MenuOpen {
             Duration::from_millis(250)
         } else {
             Duration::from_secs(1)
         };
-        wait_for_messages(limit.min(longest).min(settle.unwrap_or(longest)));
+        wait_for_messages(limit.min(longest).min(until_scan.unwrap_or(longest)));
         Ok(())
     }
 
@@ -259,10 +270,13 @@ impl SnowLayer {
     }
 
     fn scan_if_changed(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.events.take_changed() {
+        self.changed |= self.events.take_changed();
+        let may_scan = !self.state.hides_overlay() || self.last_scan.elapsed() >= HIDDEN_SCAN_GAP;
+        if self.changed && may_scan {
+            self.changed = false;
             self.scan()?;
             self.settle_at = Some(Instant::now() + SETTLE);
-        } else if self.settle_at.is_some_and(|at| Instant::now() >= at) {
+        } else if !self.changed && self.settle_at.is_some_and(|at| Instant::now() >= at) {
             self.scan()?;
             self.settle_at = None;
         }
@@ -271,8 +285,15 @@ impl SnowLayer {
 
     fn scan(&mut self) -> Result<(), Box<dyn Error>> {
         let started = Instant::now();
+        self.last_scan = started;
         self.scanner.scan(&self.monitor, self.overlay.handle())?;
-        let layout = compute_layout(self.monitor.rect, &self.scanner.windows);
+        let mut layout = compute_layout(self.monitor.rect, &self.scanner.windows);
+        if let Some(ids) = &self.rehearsal {
+            layout = Layout {
+                occluders: layout.occluders,
+                ..self.layout_of_only(ids)
+            };
+        }
         // Most events change nothing that matters here.
         if layout != self.layout {
             self.ahead = predicted_occluders(&self.layout, &layout);
@@ -284,6 +305,22 @@ impl SnowLayer {
         }
         self.stats.scans.add(started);
         Ok(())
+    }
+
+    fn layout_of_only(&self, ids: &[isize]) -> Layout {
+        let mut windows = self.scanner.windows.clone();
+        windows.retain(|window| ids.contains(&window.id));
+        compute_layout(self.monitor.rect, &windows)
+    }
+
+    /// The rehearsed scene as it would look on an otherwise empty desktop. Never shown on screen.
+    pub fn rehearsal_picture(&mut self) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+        let Some(ids) = &self.rehearsal else {
+            return Ok(None);
+        };
+        let layout = self.layout_of_only(ids);
+        self.list.build(&self.sim, &layout, &[], 0.0);
+        self.overlay.read_back(&self.list).map(Some)
     }
 
     /// The current picture as top-down premultiplied BGRA, and its size.
