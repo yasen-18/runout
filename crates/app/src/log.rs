@@ -72,16 +72,30 @@ pub fn open() {
 }
 
 pub fn write(message: &str) {
+    let line = line(message);
+    // Nobody may be reading the console.
+    let _ = io::stdout().write_all(line.as_bytes());
+    keep(&line);
+}
+
+/// For what the console shows in another way.
+pub fn write_to_file(message: &str) {
+    keep(&line(message));
+}
+
+fn keep(line: &str) {
+    if let Some(log) = &mut *LOG.lock().unwrap_or_else(PoisonError::into_inner) {
+        // There is nowhere to report a full disk to.
+        let _ = log.write(line);
+    }
+}
+
+fn line(message: &str) -> String {
     let mut end = message.len().min(LONGEST_MESSAGE);
     while !message.is_char_boundary(end) {
         end -= 1;
     }
-    let line = format!("{}  {}\r\n", time(), &message[..end]);
-    // Nobody may be reading the console, and there is nowhere to report a full disk to.
-    let _ = io::stdout().write_all(line.as_bytes());
-    if let Some(log) = &mut *LOG.lock().unwrap_or_else(PoisonError::into_inner) {
-        let _ = log.write(&line);
-    }
+    format!("{}  {}\r\n", time(), &message[..end])
 }
 
 fn time() -> String {

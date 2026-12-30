@@ -76,7 +76,7 @@ fn start(options: &Options) -> Result<(), Error> {
     let result = run(options, &instance);
     match &result {
         Ok(()) => log::write("runout ends"),
-        Err(error) => log::write(&format!("runout ends: {error}")),
+        Err(error) => log::write_to_file(&format!("runout ends: {error}")),
     }
     result
 }

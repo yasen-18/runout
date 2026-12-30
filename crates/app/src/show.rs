@@ -280,7 +280,10 @@ fn offer(reading: &Reading, track: &Track, all: &[Reading], sessions_known: bool
         .map(|other| &other.snapshot);
     if let Some(session) = session
         && matches!(session.art, Art::Embedded(_))
-        && session.track.as_ref().is_some_and(|its| its.is_same(track))
+        && session
+            .track
+            .as_ref()
+            .is_some_and(|its| has_same_cover(its, track))
     {
         return (session.art.clone(), true);
     }
@@ -290,6 +293,15 @@ fn offer(reading: &Reading, track: &Track, all: &[Reading], sessions_known: bool
         Art::LocalFile(_) | Art::Embedded(_) => true,
     };
     (own.clone(), at_once)
+}
+
+/// Like `Track::is_same`, but the two ways of asking Spotifast may list several artists differently.
+fn has_same_cover(a: &Track, b: &Track) -> bool {
+    let a = Track {
+        artists: b.artists.clone(),
+        ..a.clone()
+    };
+    a.is_same(b)
 }
 
 fn retry_delay(failures: u32) -> Duration {
@@ -422,6 +434,13 @@ mod tests {
         let mut stage = Stage::new();
         stage.read(&[cli("A", web("a")), session("A", embedded("a"))]);
         assert_eq!(stage.next_load(), Some(embedded("a")));
+
+        let mut other_artists = session("B", embedded("b"));
+        if let Some(track) = &mut other_artists.snapshot.track {
+            track.artists = "The Invented & Friends".into();
+        }
+        stage.read(&[cli("B", web("b")), other_artists]);
+        assert_eq!(stage.next_load(), Some(embedded("b")));
     }
 
     #[test]
