@@ -70,6 +70,10 @@ fn main() -> Result<(), Error> {
 fn run(arguments: &Arguments) -> Result<(), Error> {
     let start = Instant::now();
     let deadline = start + Duration::from_secs(arguments.seconds);
+    println!(
+        "before attaching: {:.0} MB private",
+        Usage::now().private_bytes as f64 / 1e6
+    );
     let mut session = Session::start(arguments.options)?;
 
     // Skip start-up, which costs far more than steady drawing.

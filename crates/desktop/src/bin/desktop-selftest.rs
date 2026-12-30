@@ -54,13 +54,16 @@ fn main() -> Result<(), Error> {
     }
 }
 
+/// Returns what it saw, for the log.
+type Check = fn() -> Result<String, Error>;
+
 fn run_checks(seconds: u64) -> Result<(), Error> {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(seconds));
         eprintln!("FAIL out of time after {seconds} s");
         std::process::exit(3);
     });
-    let checks: [(&str, fn() -> Result<String, Error>); 7] = [
+    let checks: [(&str, Check); 7] = [
         ("off-screen frame", check_snapshot),
         ("transparent composition", || {
             check_composition(SurfaceMode::Visual)
