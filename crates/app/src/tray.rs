@@ -248,6 +248,8 @@ impl State {
         unsafe {
             if Shell_NotifyIconW(NIM_ADD, &icon).as_bool() {
                 let _ = Shell_NotifyIconW(NIM_SETVERSION, &icon);
+            } else {
+                log::write("the task bar did not take the icon");
             }
         }
     }
