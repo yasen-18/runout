@@ -3,11 +3,11 @@
 pub mod parse;
 pub mod run;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::source::{Event, PlayerSource, Reading, SourceId};
@@ -64,29 +64,41 @@ pub struct SpotifastSource {
     latest: Arc<Mutex<Option<Snapshot>>>,
     nudge: Nudge,
     stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
 }
+
+/// Finds the program, given the path from Settings. Can take long if a drive does not answer.
+type Finder = fn(Option<&Path>) -> Option<PathBuf>;
 
 impl SpotifastSource {
     /// `configured_exe` is the path from Settings, if there is one.
     pub fn start(configured_exe: Option<PathBuf>, events: mpsc::Sender<Event>) -> Self {
+        Self::start_with(run::find_exe, configured_exe, events)
+    }
+
+    fn start_with(
+        find_exe: Finder,
+        configured_exe: Option<PathBuf>,
+        events: mpsc::Sender<Event>,
+    ) -> Self {
         let latest = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let (wake, woken) = mpsc::channel();
         let has_session = Arc::new(AtomicBool::new(false));
         let worker = Worker {
+            find_exe,
             configured_exe,
+            found_exe: None,
             has_session: has_session.clone(),
             latest: latest.clone(),
             events,
             stop: stop.clone(),
             failures: 0,
         };
+        thread::spawn(move || worker.run(&woken));
         Self {
             latest,
             nudge: Nudge { wake, has_session },
             stop,
-            worker: Some(thread::spawn(move || worker.run(&woken))),
         }
     }
 
@@ -109,18 +121,19 @@ impl PlayerSource for SpotifastSource {
 }
 
 impl Drop for SpotifastSource {
-    /// Waits for the worker so that no child process is left behind. It notices within 50 ms.
+    /// Does not wait for the worker, which may be stuck looking for the program on a drive that
+    /// does not answer. It ends by itself, and within 50 ms kills a command it is running.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.nudge.read_now();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
 struct Worker {
+    find_exe: Finder,
     configured_exe: Option<PathBuf>,
+    /// Kept until it cannot be started, because looking for it can be slow.
+    found_exe: Option<PathBuf>,
     has_session: Arc<AtomicBool>,
     latest: Arc<Mutex<Option<Snapshot>>>,
     events: mpsc::Sender<Event>,
@@ -155,7 +168,13 @@ impl Worker {
 
     /// Reads once and returns how long to wait before the next read.
     fn read(&mut self) -> Duration {
-        let Some(exe) = run::find_exe(self.configured_exe.as_deref()) else {
+        if self.found_exe.is_none() {
+            self.found_exe = (self.find_exe)(self.configured_exe.as_deref());
+            if self.stop.load(Ordering::Relaxed) {
+                return Duration::ZERO;
+            }
+        }
+        let Some(exe) = self.found_exe.clone() else {
             return self.not_running();
         };
         match run::is_process_running(exe.file_name().unwrap_or_default()) {
@@ -186,7 +205,12 @@ impl Worker {
             }
             Err(RunError::Failed(_)) => self.not_running(),
             Err(RunError::Cancelled) => Duration::ZERO,
-            Err(error) => self.failed(format!("could not read Spotifast: {error}")),
+            Err(error) => {
+                if matches!(error, RunError::Start(_)) {
+                    self.found_exe = None;
+                }
+                self.failed(format!("could not read Spotifast: {error}"))
+            }
         }
     }
 
@@ -222,5 +246,70 @@ fn interval_for(state: PlayState, has_session: bool) -> Duration {
         (PlayState::Playing, false) => interval::PLAYING,
         (PlayState::Paused | PlayState::Stopped, true) => interval::IDLE_WITH_SESSION,
         (PlayState::Paused | PlayState::Stopped, false) => interval::IDLE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU32;
+
+    use super::*;
+
+    /// Keeps announcing changes, which makes the worker read about four times a second.
+    fn nudge_for(source: &SpotifastSource, time: Duration) {
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            source.nudge().read_now();
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn closing_does_not_wait_for_a_slow_search() {
+        let (events, inbox) = mpsc::channel();
+        let slow: Finder = |_| {
+            thread::sleep(Duration::from_millis(1500));
+            None
+        };
+        let source = SpotifastSource::start_with(slow, None, events);
+        thread::sleep(Duration::from_millis(100));
+        let closing = Instant::now();
+        drop(source);
+        assert!(closing.elapsed() < Duration::from_millis(500));
+        // The worker still ends, and drops its sender when it does.
+        assert_eq!(
+            inbox.recv_timeout(Duration::from_secs(5)).err(),
+            Some(RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn a_found_program_is_not_searched_for_again() {
+        static SEARCHES: AtomicU32 = AtomicU32::new(0);
+        let find: Finder = |_| {
+            SEARCHES.fetch_add(1, Ordering::Relaxed);
+            Some(PathBuf::from(r"C:\no-such-folder\not-running-either.exe"))
+        };
+        let (events, _inbox) = mpsc::channel();
+        let source = SpotifastSource::start_with(find, None, events);
+        nudge_for(&source, Duration::from_millis(1200));
+        assert_eq!(SEARCHES.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_started_is_searched_for_again() {
+        static SEARCHES: AtomicU32 = AtomicU32::new(0);
+        // The name of a running process, so that the command is tried, in a missing folder.
+        let find: Finder = |_| {
+            SEARCHES.fetch_add(1, Ordering::Relaxed);
+            let own = std::env::current_exe().ok()?;
+            Some(Path::new(r"C:\no-such-folder").join(own.file_name()?))
+        };
+        let (events, inbox) = mpsc::channel();
+        let source = SpotifastSource::start_with(find, None, events);
+        nudge_for(&source, Duration::from_millis(1200));
+        assert!(SEARCHES.load(Ordering::Relaxed) >= 2);
+        drop(source);
+        assert!(inbox.iter().any(|event| matches!(event, Event::Problem(_))));
     }
 }

@@ -49,6 +49,38 @@ enum Signal {
     Stop,
 }
 
+/// What a batch of signals calls for.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Reaction {
+    stop: bool,
+    /// Open all sessions afresh. Their keys change, so signals about single ones are then spent.
+    reopen: bool,
+    /// Spotifast's command may now give a different answer.
+    read_spotifast: bool,
+}
+
+impl Reaction {
+    /// `spotifast_keys` are the open sessions that belong to Spotifast.
+    fn to(batch: &[Signal], spotifast_keys: &[u64]) -> Self {
+        let mut reaction = Self::default();
+        for signal in batch {
+            match signal {
+                Signal::Stop => reaction.stop = true,
+                Signal::Sessions => {
+                    reaction.reopen = true;
+                    // Changes announced while the handlers are being replaced go unheard.
+                    // A session that appears or goes is reported by `tell_spotifast`.
+                    reaction.read_spotifast |= !spotifast_keys.is_empty();
+                }
+                Signal::Media(key) | Signal::Playback(key) => {
+                    reaction.read_spotifast |= spotifast_keys.contains(key);
+                }
+            }
+        }
+        reaction
+    }
+}
+
 pub struct SmtcSource {
     latest: Arc<Mutex<Vec<Reading>>>,
     signals: mpsc::Sender<Signal>,
@@ -138,23 +170,31 @@ impl Worker {
             };
             // Players fire several events per change, so take everything that is waiting.
             let batch: Vec<Signal> = std::iter::once(first).chain(inbox.try_iter()).collect();
-            if batch.contains(&Signal::Stop) {
+            let spotifast_keys: Vec<u64> = sessions
+                .iter()
+                .filter(|session| session.source.is_spotifast_session())
+                .map(|session| session.key)
+                .collect();
+            let reaction = Reaction::to(&batch, &spotifast_keys);
+            if reaction.stop {
                 return Ok(());
             }
-            if batch.contains(&Signal::Sessions) {
+            if reaction.reopen {
                 sessions = self.open_sessions(&manager, &sessions)?;
                 self.tell_spotifast(&sessions);
+            }
+            if reaction.read_spotifast
+                && let Some(spotifast) = &self.spotifast
+            {
+                spotifast.read_now();
+            }
+            if reaction.reopen {
                 continue;
             }
             for session in &mut sessions {
                 let media_changed = batch.contains(&Signal::Media(session.key));
                 if !media_changed && !batch.contains(&Signal::Playback(session.key)) {
                     continue;
-                }
-                if let Some(spotifast) = &self.spotifast
-                    && session.source.is_spotifast_session()
-                {
-                    spotifast.read_now();
                 }
                 self.read(session, media_changed);
             }
@@ -529,6 +569,25 @@ mod tests {
             play_state(PlaybackStatus::Stopped, playing),
             PlayState::Stopped
         );
+    }
+
+    #[test]
+    fn a_spotifast_change_is_read_even_when_sessions_change_with_it() {
+        const SPOTIFAST: u64 = 4;
+        let react = |batch: &[Signal]| Reaction::to(batch, &[SPOTIFAST]);
+        for change in [Signal::Playback(SPOTIFAST), Signal::Media(SPOTIFAST)] {
+            let alone = react(&[change]);
+            assert!(alone.read_spotifast && !alone.reopen);
+            for batch in [[change, Signal::Sessions], [Signal::Sessions, change]] {
+                let both = react(&batch);
+                assert!(both.read_spotifast && both.reopen);
+            }
+        }
+        assert!(react(&[Signal::Sessions]).read_spotifast);
+        assert!(!react(&[Signal::Playback(9)]).read_spotifast);
+        assert!(react(&[Signal::Playback(9), Signal::Stop]).stop);
+        // Without a session of its own, Spotifast is read regularly anyway.
+        assert!(!Reaction::to(&[Signal::Sessions, Signal::Media(9)], &[]).read_spotifast);
     }
 
     #[test]
