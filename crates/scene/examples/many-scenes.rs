@@ -134,7 +134,7 @@ fn run_offscreen(
         }
         memory(number, &look);
     }
-    // The graphics driver gives memory back only after a few seconds of drawing.
+    // The graphics driver gives memory back only after a few seconds.
     let rest = Instant::now();
     while rest.elapsed() < Duration::from_secs(8) {
         scene.draw(&screen.target(), &screen.view(), Instant::now())?;
