@@ -104,6 +104,8 @@ pub struct LiveRoom {
     pub cover_side: u32,
     /// `None` until the covers are known.
     bindings: Option<Bindings>,
+    /// How far the stack has faded to its new state.
+    new_stack: f64,
     pub stack: Stack,
 
     style: Style,
@@ -288,6 +290,7 @@ impl LiveRoom {
                 .next_multiple_of(64)
                 .clamp(64, 1024),
             bindings: None,
+            new_stack: 0.0,
             stack,
             style,
             words: Default::default(),
@@ -435,6 +438,7 @@ impl LiveRoom {
         if self.uniforms.bulb[3] > 0.0 {
             self.uniforms.bulb[3] = self.drift.lamp();
         }
+        self.new_stack = f64::from(motion.stack.amount(now));
         let angle = motion.turn.angle();
         self.uniforms.turn[0] = angle.cos() as f32;
         self.uniforms.turn[1] = angle.sin() as f32;
@@ -461,8 +465,7 @@ impl LiveRoom {
         }
         // The timer has room for one of these a frame.
         let timer = kit.timer.as_ref().filter(|_| !fading_in);
-        let new_stack = f64::from(motion.stack.amount(now));
-        self.composite(kit, timer, encoder, &parts, new_stack);
+        self.composite(kit, timer, encoder, &parts);
         self.empty = false;
         let pixels = |area: &Area| f64::from(area.width) * f64::from(area.height);
         Ok(Some(
@@ -470,15 +473,19 @@ impl LiveRoom {
         ))
     }
 
-    /// Redraws parts of the kept picture, text included. `new_stack` says how far the stack has faded
-    /// to its new state.
+    /// The part of `area` that looks different with the stack's new state, while it fades to that.
+    fn changing(&self, area: &Area) -> Option<Area> {
+        let stack = self.stack.area.filter(|_| self.new_stack > 0.0)?;
+        stack.overlap(area)
+    }
+
+    /// Redraws parts of the kept picture, text included.
     fn composite(
         &self,
         kit: &Kit,
         timer: Option<&Timer>,
         encoder: &mut wgpu::CommandEncoder,
         parts: &[Area],
-        new_stack: f64,
     ) {
         let Some(bindings) = &self.bindings else {
             return;
@@ -495,10 +502,9 @@ impl LiveRoom {
             pass.set_pipeline(&kit.pipelines.room);
             pass.set_bind_group(0, &bindings.from, &[]);
             pass.draw(0..3, 0..1);
-            let changing = self.stack.area.filter(|_| new_stack > 0.0);
-            if let Some(stack) = changing.and_then(|stack| stack.overlap(part)) {
+            if let Some(stack) = self.changing(part) {
                 pass.set_scissor_rect(stack.x, stack.y, stack.width, stack.height);
-                pass.set_blend_constant(evenly(new_stack));
+                pass.set_blend_constant(evenly(self.new_stack));
                 pass.set_pipeline(&kit.pipelines.room_over);
                 pass.set_bind_group(0, &bindings.to, &[]);
                 pass.draw(0..3, 0..1);
@@ -522,6 +528,14 @@ impl LiveRoom {
             pass.set_pipeline(&kit.pipelines.label);
             pass.set_bind_group(0, &bindings.from, &[]);
             pass.draw(0..3, 0..1);
+            // In a near view the stack's shadow may reach the label.
+            if let Some(stack) = self.changing(&area) {
+                pass.set_scissor_rect(stack.x, stack.y, stack.width, stack.height);
+                pass.set_blend_constant(evenly(self.new_stack));
+                pass.set_pipeline(&kit.pipelines.label_over);
+                pass.set_bind_group(0, &bindings.to, &[]);
+                pass.draw(0..3, 0..1);
+            }
         }
     }
 

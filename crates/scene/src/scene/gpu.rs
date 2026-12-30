@@ -29,6 +29,8 @@ pub struct Pipelines {
     /// The same over what is already there, as much as the blend constant says.
     pub room_over: wgpu::RenderPipeline,
     pub label: wgpu::RenderPipeline,
+    /// As `room_over`.
+    pub label_over: wgpu::RenderPipeline,
     pub copy: wgpu::RenderPipeline,
     /// As `room_over`.
     pub fade: wgpu::RenderPipeline,
@@ -97,6 +99,7 @@ impl Pipelines {
             room: make("vertex", "fragment_room", Some(&layout), format, None),
             room_over: make("vertex", "fragment_room", Some(&layout), format, partly),
             label: make("vertex", "fragment_label", Some(&layout), format, None),
+            label_over: make("vertex", "fragment_label", Some(&layout), format, partly),
             copy: make("vertex", "fragment_copy", Some(&copying), format, None),
             fade: make("vertex", "fragment_copy", Some(&copying), format, partly),
             text: make("vertex", "fragment_text", None, format, over),
