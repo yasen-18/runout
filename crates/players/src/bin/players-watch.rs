@@ -12,8 +12,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use runout_players::smtc::{AppFilter, SmtcSource};
+use runout_players::spin::Spin;
 use runout_players::spotifast::SpotifastSource;
-use runout_players::{Art, Choice, Event, PlayerSource, Players, Reading, SourceId};
+use runout_players::{Art, Choice, Event, PlayState, PlayerSource, Players, Reading, SourceId};
 
 const COMPARE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -93,6 +94,8 @@ fn watch(options: Options) {
 
     let mut players = Players::new(sources, options.choice);
     log("nothing playing yet".to_owned());
+    let mut spin = Spin::default();
+    let mut spinning = false;
     let mut next_comparison = started + COMPARE_INTERVAL;
     loop {
         let now = Instant::now();
@@ -103,11 +106,17 @@ fn watch(options: Options) {
             log(compare(players.readings(), now));
             next_comparison += COMPARE_INTERVAL;
         }
-        let wake_at = if options.compare {
-            next_comparison.min(end)
-        } else {
-            end
-        };
+        if spin.is_spinning(now) != spinning {
+            spinning = !spinning;
+            log(format!(
+                "record {}",
+                if spinning { "spins" } else { "stops" }
+            ));
+        }
+        let mut wake_at = spin.next_change(now).unwrap_or(end).min(end);
+        if options.compare {
+            wake_at = wake_at.min(next_comparison);
+        }
         let event = match inbox.recv_timeout(wake_at.saturating_duration_since(now)) {
             Ok(event) => event,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -118,6 +127,10 @@ fn watch(options: Options) {
                 if players.refresh() {
                     log(describe(players.current()));
                 }
+                let state = players
+                    .current()
+                    .map_or(PlayState::Stopped, |reading| reading.snapshot.state);
+                spin.update(state, Instant::now());
             }
             Event::CliCall { took, outcome } => {
                 log(format!("cli call {} ms, {outcome}", took.as_millis()));

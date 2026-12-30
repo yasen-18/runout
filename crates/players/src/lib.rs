@@ -2,6 +2,7 @@
 
 pub mod smtc;
 pub mod source;
+pub mod spin;
 pub mod spotifast;
 pub mod track;
 
