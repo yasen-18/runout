@@ -121,6 +121,9 @@ impl Show {
         };
         let is_new = !self.track.as_ref().is_some_and(|old| old.is_same(track));
         if is_new {
+            if self.track.is_some() {
+                self.spin.track_changed(now);
+            }
             self.track_since = now;
             self.chosen = None;
         }
@@ -636,6 +639,23 @@ mod tests {
         assert_eq!(stage.next_load(), None);
         assert!(stage.shows(None, &[&a]));
         assert_eq!(stage.show.next_change(stage.now), None);
+    }
+
+    /// Spotifast pauses for up to 0.85 s while the next track loads.
+    #[test]
+    fn the_record_turns_on_while_the_next_track_loads() {
+        let start = Instant::now();
+        let mut show = Show::new(start, true);
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut read = |state, title, now| {
+            let reading = reading(SourceId::Spotifast, state, title, Art::None);
+            show.read(Some(&reading), std::slice::from_ref(&reading), now);
+            show.state(now + Duration::from_millis(840)).spinning
+        };
+        assert!(read(PlayState::Playing, "One", at(0)));
+        assert!(read(PlayState::Paused, "Two", at(60_000)));
+        assert!(read(PlayState::Playing, "Two", at(60_850)));
+        assert!(!read(PlayState::Paused, "Two", at(90_000)));
     }
 
     #[test]
