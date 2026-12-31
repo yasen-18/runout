@@ -132,10 +132,19 @@ impl Pictures {
 
     /// RGBA for `area` of the screen. Red: how much of the pixel's light comes from the cover on the
     /// stand. Green and blue: how much of the pixel is label and picture. Alpha is 0.
-    pub fn areas(&self, masks: &Masks, brightness: &Brightness, area: &Area) -> Vec<u8> {
+    /// With `cut_out`, red is never 0 where there is any cover. Next to a bright wall its share of the
+    /// light is so small there that it would get lost, and the wall would show.
+    pub fn areas(
+        &self,
+        masks: &Masks,
+        brightness: &Brightness,
+        area: &Area,
+        cut_out: bool,
+    ) -> Vec<u8> {
         let width = self.size.0 as usize;
         let size = (width, self.size.1 as usize);
         let source = masks.0.as_chunks::<4>().0;
+        let least_share = if cut_out { 1e-4 } else { 0.0 };
         let mut output = Vec::with_capacity(area.width as usize * area.height as usize * 4);
         let (columns, rows) = self.axes(area);
         resample::<4>(
@@ -153,9 +162,11 @@ impl Pictures {
                         _ => {
                             let coverage = f32::from(cover) / 255.0;
                             let behind = around((x, y), size, 2).filter(|at| source[*at][0] == 0);
-                            mean(behind.map(|at| brightness.0[at])).map_or(coverage, |behind| {
-                                share_of_light(brightness.0[at], (1.0 - coverage) * behind)
-                            })
+                            mean(behind.map(|at| brightness.0[at]))
+                                .map_or(coverage, |behind| {
+                                    share_of_light(brightness.0[at], (1.0 - coverage) * behind)
+                                })
+                                .max(least_share)
                         }
                     };
                     *pixel = [share * light, light, f32::from(label), f32::from(picture)];
@@ -163,7 +174,8 @@ impl Pictures {
             },
             |_, row| {
                 output.extend(row.iter().flat_map(|[cover, light, label, picture]| {
-                    let cover = cover / light * 255.0;
+                    let least = if cut_out && *cover > 0.0 { 1.0 } else { 0.0 };
+                    let cover = (cover / light * 255.0).max(least);
                     [cover, *label, *picture, 0.0].map(|value| value.round() as u8)
                 }));
             },
@@ -445,7 +457,7 @@ mod tests {
             }
         }
         let masks = pictures.read_masks().expect("masks");
-        let areas = pictures.areas(&masks, &brightness, &whole());
+        let areas = pictures.areas(&masks, &brightness, &whole(), false);
         let sleeves = pictures.sleeves(&masks, &brightness, &whole());
         let pairs = areas.as_chunks().0.iter().zip(sleeves.as_chunks::<4>().0);
         for (at, (areas, sleeves)) in pairs.enumerate() {
@@ -532,6 +544,23 @@ mod tests {
         assert_eq!(shares(beyond, smeared), [0.0, 20.0, 0.0, 0.0, 0.0]);
         assert_eq!(shares(beyond, even), [0.0; RECENT]);
         assert_eq!(shares([0; 7], bright), [0.0; RECENT]);
+    }
+
+    #[test]
+    fn a_trace_of_the_cover_is_kept_only_without_background() {
+        let size = (3, 1);
+        let fit = Fit::cover(size, size);
+        let row = Pictures::new(PathBuf::new(), size, 1, &fit, DVec2::ZERO);
+        // The cover, a pixel with a little of it, and the wall, about a hundred times as bright and
+        // not everywhere the same.
+        let masks = Masks([[255, 0, 0, 0], [10, 0, 0, 0], [0; 4]].concat());
+        let brightness = Brightness(vec![1.0, 95.0, 100.0]);
+        let red = |cut_out| {
+            let areas = row.areas(&masks, &brightness, &Area::full(size), cut_out);
+            [0, 4, 8].map(|at| areas[at])
+        };
+        assert_eq!(red(false), [255, 0, 0]);
+        assert_eq!(red(true), [255, 1, 0]);
     }
 
     #[test]

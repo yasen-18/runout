@@ -7,7 +7,8 @@ struct Room {
     tone: vec4f,
     // How far the cover and the text have faded to their new state.
     fade: vec4f,
-    // Cosine and sine of the record's angle, number of lights.
+    // Cosine and sine of the record's angle, number of lights, and within how many pixels an edge
+    // pixel of a cover finds one that is all cover.
     turn: vec4f,
     // Left, top, width and height in pixels.
     text: vec4f,
@@ -96,9 +97,8 @@ fn recent(index: u32, position: vec2f) -> vec3f {
     }
 }
 
-// What the sleeves leave of the light at a pixel of `stack_masks`.
-fn sleeves(at: vec2i, position: vec2f) -> vec3f {
-    let packed = textureLoad(stack_masks, at, 0, 0);
+// What the sleeves leave of the light, for a pixel of `stack_masks`.
+fn sleeves(packed: vec4f, position: vec2f) -> vec3f {
     if packed.g == 0.0 {
         return vec3f(1.0);
     }
@@ -116,6 +116,62 @@ fn all_lights(from_: texture_2d_array<f32>, pixel: vec2i) -> vec3f {
         light += textureLoad(from_, pixel, i, 0).rgb * room.weights[i / 4u][i % 4u];
     }
     return light;
+}
+
+fn in_stack(pixel: vec2i) -> bool {
+    let at = pixel - vec2i(room.stack.xy);
+    return all(at >= vec2i(0)) && all(at < vec2i(room.stack.zw));
+}
+
+fn light_at(pixel: vec2i) -> vec3f {
+    if !in_stack(pixel) {
+        return all_lights(layers, pixel);
+    }
+    let whole_screen = all(textureDimensions(stack_layers) == textureDimensions(layers));
+    return all_lights(stack_layers, select(pixel - vec2i(room.stack.xy), pixel, whole_screen));
+}
+
+fn sleeves_at(pixel: vec2i) -> vec4f {
+    if !in_stack(pixel) {
+        return vec4f(0.0);
+    }
+    return textureLoad(stack_masks, pixel - vec2i(room.stack.xy), 0, 0);
+}
+
+// Only without background: how much of the pixel is one of the things, and how dark their shadow is.
+fn cutout_at(pixel: vec2i) -> vec2f {
+    if !in_stack(pixel) {
+        return textureLoad(masks, pixel, 1, 0).rg;
+    }
+    return textureLoad(stack_masks, pixel - vec2i(room.stack.xy), 1, 0).rg;
+}
+
+fn all_cover(pixel: vec2i) -> bool {
+    let packed = sleeves_at(pixel);
+    let share = max(textureLoad(masks, pixel, 0, 0).r, packed.g + packed.b);
+    return min(share, cutout_at(pixel).r) > 0.999;
+}
+
+// The light on the nearest pixels that are all cover, and in w whether there are any.
+fn light_on_cover(pixel: vec2i) -> vec4f {
+    let last = vec2i(textureDimensions(masks)) - 1;
+    for (var ring = 1; ring <= i32(room.turn.w); ring++) {
+        var sum = vec4f(0.0);
+        for (var y = -ring; y <= ring; y++) {
+            // All of the first and last row, and only the ends of the others.
+            let across = select(2 * ring, 1, abs(y) == ring);
+            for (var x = -ring; x <= ring; x += across) {
+                let other = pixel + vec2i(x, y);
+                if all(other >= vec2i(0)) && all(other <= last) && all_cover(other) {
+                    sum += vec4f(light_at(other), 1.0);
+                }
+            }
+        }
+        if sum.w > 0.0 {
+            return vec4f(sum.rgb / sum.w, 1.0);
+        }
+    }
+    return vec4f(0.0);
 }
 
 // Soft light around the bulb: what a lens and the eye add. Sizes in bulb radii.
@@ -140,34 +196,32 @@ fn dither(position: vec2f) -> f32 {
 
 fn shade(position: vec2f, mask: vec4f) -> vec4f {
     let pixel = vec2i(position);
-    let in_stack = pixel - vec2i(room.stack.xy);
-    let stack = all(in_stack >= vec2i(0)) && all(in_stack < vec2i(room.stack.zw));
     var things = 1.0;
     var shadow = 0.0;
     if room.stand.w > 0.0 {
-        var cut = vec2f(0.0);
-        if stack {
-            cut = textureLoad(stack_masks, in_stack, 1, 0).rg;
-        } else {
-            cut = textureLoad(masks, pixel, 1, 0).rg;
-        }
+        let cut = cutout_at(pixel);
         things = cut.r;
         shadow = cut.g;
         if things == 0.0 {
             return vec4f(0.0, 0.0, 0.0, shadow);
         }
     }
-    var light = vec3f(0.0);
-    if stack {
-        let whole_screen = all(textureDimensions(stack_layers) == textureDimensions(layers));
-        light = all_lights(stack_layers, select(in_stack, pixel, whole_screen));
-        light *= sleeves(in_stack, position);
-    } else {
-        light = all_lights(layers, pixel);
+    var light = light_at(pixel);
+    var on_stand = mask.r;
+    var packed = sleeves_at(pixel);
+    if things < 1.0 && (on_stand > 0.0 || packed.g > 0.0) {
+        // The light here is partly that of the background, which is left out.
+        let own = light_on_cover(pixel);
+        if own.w > 0.0 {
+            light = own.rgb;
+            on_stand = select(0.0, 1.0, on_stand > 0.0);
+            packed = vec4f(packed.r, packed.gb / max(packed.g + packed.b, 1e-3), 0.0);
+        }
     }
+    light *= sleeves(packed, position);
     // The picture areas are white in the room, so the colour there is light times art.
-    if mask.r > 0.0 {
-        light *= mix(vec3f(1.0), cover(spot(0u, position)) * room.stand.rgb, mask.r);
+    if on_stand > 0.0 {
+        light *= mix(vec3f(1.0), cover(spot(0u, position)) * room.stand.rgb, on_stand);
     }
     if mask.g > 0.0 {
         let s = spot(1u, position);

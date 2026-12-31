@@ -242,6 +242,8 @@ impl LiveRoom {
             }
         }
         let stack = Stack::new(target, room.clone(), *fit, look.background);
+        // The files soften an edge over two of their pixels, and scaling over one more on screen.
+        let soft_edge = (2.0 * fit.scale).ceil() + 1.0;
         let uniforms = Uniforms {
             // Without a bulb its weight stays 0.
             bulb: room.bulb.as_ref().map_or([0.0, 0.0, 1.0, 0.0], |bulb| {
@@ -256,7 +258,7 @@ impl LiveRoom {
                 room.tone.range.1,
                 tone_size as f32,
             ],
-            turn: [1.0, 0.0, room.lights.len() as f32, 0.0],
+            turn: [1.0, 0.0, room.lights.len() as f32, soft_edge as f32],
             text: [text_x, text_y, style.width, style.height].map(|value| value as f32),
             planes,
             stack: stack.area.as_ref().map_or([0.0; 4], |area| {

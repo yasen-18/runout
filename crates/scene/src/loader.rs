@@ -199,7 +199,9 @@ impl Order {
             desk.send(Piece::Light(layer, pixels));
         })?;
         let masks = pictures.read_masks()?;
-        desk.send(Piece::Areas(pictures.areas(&masks, &brightness, &whole)));
+        let cut_out = !self.look.background;
+        let areas = pictures.areas(&masks, &brightness, &whole, cut_out);
+        desk.send(Piece::Areas(areas));
         if let Some(area) = stack {
             desk.send(Piece::Sleeves(pictures.sleeves(&masks, &brightness, &area)));
         }

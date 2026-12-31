@@ -5,7 +5,7 @@ use glam::DVec2;
 
 use super::covers::PAPER;
 use super::*;
-use crate::geometry::Fit;
+use crate::geometry::{Area, Fit};
 use crate::offscreen::Offscreen;
 use crate::rgb9e5;
 use crate::room::Room;
@@ -620,6 +620,73 @@ fn without_background_only_the_things_and_their_shadow_stay() {
     let middle = ((left + right) / 2.0, (top + bottom) / 2.0);
     assert_eq!(alpha(0.25 + middle.0 / 2.0, 0.5 + middle.1 / 2.0), 255);
     assert_eq!(alpha(middle.0, 0.3), 0);
+}
+
+/// The wall in the made-up room is as bright as white paper, so what is left of it next to a cover
+/// would be a light line.
+#[test]
+fn without_background_no_wall_shows_at_the_edges_of_covers() {
+    for (screen, size) in [((160, 96), 0.7), ((240, 150), 1.0), ((700, 420), 1.3)] {
+        let state = State {
+            look: Look {
+                background: false,
+                size,
+                ..Look::default()
+            },
+            ..State::default()
+        };
+        let fit = Fit::standing(synthetic::SIZE, screen, f64::from(size));
+        let mut stage = Stage::with_stack(&format!("edges-{}", screen.0), screen, state);
+        let mut time = 0.0;
+        // Dark covers would become too bright and coloured ones too grey.
+        for colour in [[0, 0, 0, 255], [200, 20, 20, 255]] {
+            for count in 0..=5 {
+                stage.handle.update(|state| {
+                    state.cover = Some(solid(colour));
+                    state.recent = (0..count).map(|_| solid(colour)).collect();
+                });
+                time = stage.rest(time);
+                let picture = stage.screen.read().expect("read");
+                let name = format!("{count} of {colour:?} on {screen:?}");
+                let covers = (0..count).map(synthetic::recent);
+                for area in covers.chain([synthetic::COVER]) {
+                    check_edges(&picture, screen, &fit, area, &name);
+                }
+            }
+        }
+    }
+}
+
+/// Every pixel that is partly cover has a colour that is also on the cover itself, as far as its
+/// alpha goes.
+fn check_edges(picture: &[u8], screen: (u32, u32), fit: &Fit, area: [f64; 4], name: &str) {
+    let [left, top, right, bottom] = area;
+    let corners = [DVec2::new(left, top), DVec2::new(right, bottom)].map(|at| fit.place(at));
+    let reach = fit.scale.max(1.0) + 1.0;
+    let around = Area::around(corners, reach, screen).expect("on screen");
+    let pixels = picture.as_chunks::<4>().0;
+    let (mut most, mut edges) = ([0.0_f32; 3], Vec::new());
+    for y in around.y..around.y + around.height {
+        for x in around.x..around.x + around.width {
+            let pixel = pixels[(y * screen.0 + x) as usize].map(f32::from);
+            if pixel[3] == 255.0 {
+                most = [0, 1, 2].map(|c| most[c].max(pixel[c]));
+            } else {
+                edges.push(((x, y), pixel));
+            }
+        }
+    }
+    assert!(edges.iter().any(|(_, pixel)| pixel[3] > 0.0), "{name}");
+    for ((x, y), pixel) in edges {
+        for c in 0..3 {
+            let wanted = most[c] * pixel[3] / 255.0;
+            // Rounding, dither, and more of the bulb's glow on the side towards it.
+            assert!(
+                pixel[c] <= wanted + 4.0,
+                "{name}: {x} {y} {pixel:?} {most:?}"
+            );
+        }
+    }
 }
 
 #[test]
