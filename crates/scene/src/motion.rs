@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::state::{Picture, State};
+use crate::state::{Picture, State, Verse};
 
 /// Measured from the reference video by matching the label between frames: 24.5 to 25.4 in both
 /// rooms. This is the only place that sets it.
@@ -253,6 +253,7 @@ pub struct Motion {
     pub cover: Fade<Art>,
     pub stack: Fade<Vec<Art>>,
     pub words: Fade<Words>,
+    pub lyrics: Fade<Option<Arc<Verse>>>,
     /// Runs only while the light drifts, so freezing it never makes it jump.
     light_clock: f64,
     /// Time of the last frame. `None` after a rest, which may have lasted any time.
@@ -267,6 +268,7 @@ impl Motion {
             cover: Fade::new(Art(state.cover.clone())),
             stack: Fade::new(stack(&state.recent)),
             words: Fade::new(words(state)),
+            lyrics: Fade::new(state.lyrics.clone()),
             light_clock: 0.0,
             last: None,
         }
@@ -294,6 +296,8 @@ impl Motion {
 
         self.words.settle(now);
         self.words.follow(&words(state), now);
+        self.lyrics.settle(now);
+        self.lyrics.follow(&state.lyrics, now);
         self.cover.settle(now);
         self.cover.follow(&Art(state.cover.clone()), now);
         self.stack.settle(now);
@@ -312,7 +316,8 @@ impl Motion {
             || self.turn.speed() > 0.0
             || self.cover.is_running()
             || self.stack.is_running()
-            || self.words.is_running();
+            || self.words.is_running()
+            || self.lyrics.is_running();
         self.last = moving.then_some(now);
         Changes {
             cover: self.cover.take_changed(),

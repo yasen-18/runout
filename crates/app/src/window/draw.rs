@@ -30,9 +30,10 @@ use windows::core::{Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use super::layout::{
-    ARTIST, Action, Area, CARD_PICTURE, COVER, Control, Kind, LINES, NETWORK, NOTES, PERCENT,
-    PHOTO_NAME, Row, SOURCE, TITLE, WIDTH,
+    ARTIST, Action, Area, CARD_PICTURE, COVER, Control, Kind, LINES, NETWORK, NOTES, PHOTO_NAME,
+    Row, SLIDERS, SOURCE, TITLE, WIDTH,
 };
+use super::sliders::{self, Scale};
 use crate::board::Playing;
 use crate::settings::Settings;
 
@@ -52,8 +53,9 @@ const OFF: Colour = Colour(0x9E9288);
 const AMBER: Colour = Colour(0xE3A45C);
 const ON_AMBER: Colour = Colour(0x1D1916);
 
-pub const NETWORK_TEXT: &str = "Runout goes online only to fetch a cover, and only when your \
-    player gives its web address instead of the picture. Nothing about you is collected or sent.";
+pub const NETWORK_TEXT: &str = "Runout goes online to fetch a cover, and only when your player \
+    gives its web address instead of the picture. With lyrics on, it also sends the song's title, \
+    artist, album and length to lrclib.net. Nothing about you is collected or sent.";
 
 /// Everything the window shows.
 #[derive(Clone, PartialEq)]
@@ -74,8 +76,17 @@ impl Shown {
             Action::HideBackground => !settings.background,
             Action::ShowText => settings.show_text,
             Action::HideCover => settings.hide_cover_while_paused,
+            Action::Lyrics => settings.lyrics.on,
+            Action::LyricsColour(ink) => settings.lyrics.ink == ink,
+            Action::LyricsNeighbours => settings.lyrics.neighbours,
             Action::Startup => self.startup_on,
-            Action::Size | Action::ChoosePhoto | Action::ClearPhoto => false,
+            Action::ChoosePhoto | Action::ClearPhoto => false,
+            Action::Size
+            | Action::LyricsSize
+            | Action::LyricsTransparency
+            | Action::LyricsAcross
+            | Action::LyricsDown
+            | Action::LyricsDelay => false,
         }
     }
 
@@ -86,6 +97,13 @@ impl Shown {
             Action::Size => !self.settings.background,
             Action::ClearPhoto => self.settings.photo.is_some(),
             Action::Startup => self.startup_possible,
+            Action::LyricsSize
+            | Action::LyricsTransparency
+            | Action::LyricsAcross
+            | Action::LyricsDown
+            | Action::LyricsColour(_)
+            | Action::LyricsNeighbours
+            | Action::LyricsDelay => self.settings.lyrics.on,
             _ => true,
         }
     }
@@ -192,7 +210,7 @@ impl Painter {
                 Kind::Radio | Kind::Button => painter.button(control, look, is_on, usable),
                 Kind::Card => painter.scene(control, look, is_on, card.as_ref()),
                 Kind::Switch => painter.switch(control, look, is_on, usable),
-                Kind::Slider => painter.slider(control, look, shown.settings.size, usable),
+                Kind::Slider => painter.slider(control, look, &shown.settings, usable),
             }
         })
     }
@@ -250,14 +268,18 @@ impl Painter {
         let row_colour = |action| if shown.is_usable(action) { TEXT } else { OFF };
         let view = Action::Framing(settings.framing);
         self.text("View", &Row::View.area(), BODY, row_colour(view))?;
-        let size = row_colour(Action::Size);
-        self.text("Size", &Row::Size.area(), BODY, size)?;
-        let percent = format!("{:.0}%", settings.size * 100.0);
         let at_the_end = Type {
             align: DWRITE_TEXT_ALIGNMENT_TRAILING,
             ..BODY
         };
-        self.text(&percent, &PERCENT, at_the_end, size)?;
+        for (row, action, label, _) in SLIDERS {
+            let colour = row_colour(action);
+            self.text(label, &row.area(), BODY, colour)?;
+            let value = sliders::text(settings, action);
+            self.text(&value, &row.value(), at_the_end, colour)?;
+        }
+        let ink = row_colour(Action::LyricsColour(settings.lyrics.ink));
+        self.text("Colour", &Row::LyricsColour.area(), BODY, ink)?;
         self.text("Photo in the frame", &Row::Photo.area(), BODY, TEXT)?;
         let photo = settings.photo.as_ref().and_then(|photo| photo.file_name());
         let photo = match photo {
@@ -346,6 +368,9 @@ impl Painter {
         if control.action == Action::HideBackground {
             self.note("Your own wallpaper shows behind the record player", &row)?;
         }
+        if control.action == Action::Lyrics {
+            self.note("In time with the music, if lrclib.net has the song", &row)?;
+        }
         let track = Area::new(row.right() - 46.0, row.y + 9.0, 42.0, 22.0);
         let knob = |x| (x, track.y + track.h / 2.0);
         if is_on {
@@ -367,11 +392,21 @@ impl Painter {
         self.text(text, &area, SMALL, QUIET)
     }
 
-    fn slider(&self, control: &Control, look: Look, size: f32, usable: bool) -> Result<()> {
+    fn slider(
+        &self,
+        control: &Control,
+        look: Look,
+        settings: &Settings,
+        usable: bool,
+    ) -> Result<()> {
         let area = control.area;
         let middle = area.y + area.h / 2.0;
         let (start, end) = (area.x + look.track.0, area.x + look.track.1);
-        let at = start + (end - start) * share(size);
+        let share = Scale::of(control.action).map_or(0.0, |scale| {
+            let step = scale.step_for(sliders::value(settings, control.action));
+            step as f32 / scale.steps() as f32
+        });
+        let at = start + (end - start) * share;
         let bar = |from: f32, to: f32| Area::new(from, middle - 2.0, to - from, 4.0);
         self.fill(&bar(start, end), 2.0, if usable { EDGE } else { LINE });
         if usable {
@@ -574,12 +609,6 @@ fn shrink((width, height): (u32, u32), rgba: &[u8], step: u32) -> ((u32, u32), V
         }
     }
     (size, pixels)
-}
-
-/// 0 for the smallest size, 1 for the largest.
-fn share(size: f32) -> f32 {
-    use crate::settings::{LARGEST, SMALLEST};
-    (size - SMALLEST) / (LARGEST - SMALLEST)
 }
 
 fn colour(Colour(rgb): Colour) -> D2D1_COLOR_F {

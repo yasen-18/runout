@@ -272,3 +272,36 @@ fn fragment_text(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let share = mix(textureLoad(words, pixel, 0, 0).rg, textureLoad(words, pixel, 1, 0).rg, room.fade.z);
     return vec4f(room.ink.rgb * share.r, share.r + (1.0 - share.r) * share.g * room.ink.a);
 }
+
+// ---------------------------------------------------------------- lyrics
+
+struct Lyrics {
+    // Left, top, width and height in pixels.
+    place: vec4f,
+    // Colour of the text and how strong the edge around it is.
+    ink: vec4f,
+    // Colour of the edge, and how solid everything is.
+    edge: vec4f,
+    // How much of layers 0 and 1 to show, and how many pixels lower than drawn.
+    layers: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> lyrics: Lyrics;
+@group(0) @binding(2) var smooth_sampler: sampler;
+
+fn verse(layer: u32, at: vec2f, down: f32) -> vec2f {
+    // Between two rows of pixels while it slides.
+    let place = vec2f(at.x, at.y - down) / lyrics.place.zw;
+    if any(place < vec2f(0.0)) || any(place > vec2f(1.0)) {
+        return vec2f(0.0);
+    }
+    return textureSampleLevel(words, smooth_sampler, place, layer, 0.0).rg;
+}
+
+@fragment
+fn fragment_lyrics(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let at = position.xy - lyrics.place.xy;
+    let share = verse(0u, at, lyrics.layers.z) * lyrics.layers.x + verse(1u, at, lyrics.layers.w) * lyrics.layers.y;
+    let edge = (1.0 - share.r) * share.g * lyrics.ink.a;
+    return vec4f(lyrics.ink.rgb * share.r + lyrics.edge.rgb * edge, share.r + edge) * lyrics.edge.a;
+}

@@ -3,6 +3,7 @@
 mod covers;
 mod gpu;
 mod live;
+mod lyrics;
 mod stack;
 
 use std::path::{Path, PathBuf};
@@ -10,12 +11,14 @@ use std::time::{Duration, Instant};
 
 use runout_desktop::scene::{Next, Scene, Target};
 
+use crate::layout::place_lyrics;
 use crate::loader::{Loading, News, Piece};
 use crate::motion::{Art, Changes, Motion, RECENT, smooth};
-use crate::state::{Handle, Look};
+use crate::state::{Handle, Look, State};
 use crate::{Error, log};
 use gpu::{begin, free_upload_memory};
 use live::{Kit, LiveRoom};
+use lyrics::Lyrics;
 
 pub use gpu::GpuTime;
 
@@ -97,7 +100,7 @@ impl Scene for RoomScene {
         stage.follow_stack(target, motion, state.recent.len().min(RECENT));
         stage
             .follow(target, &self.assets, &state.look.simplified(), motion, now)
-            .and_then(|()| stage.draw(target, view, (motion, changes, now)))
+            .and_then(|()| stage.draw(target, view, &state, (motion, changes, now)))
             .map_err(|error| error.to_string())?;
         Ok(if changes.moving {
             Next::Vsync
@@ -133,6 +136,8 @@ struct Stage {
     kit: Kit,
     shown: Box<LiveRoom>,
     change: Change,
+    /// `None` while there are none to show.
+    lyrics: Option<Lyrics>,
     /// A look that could not be loaded. Not tried again until another one was wished for.
     failed: Option<Look>,
 }
@@ -159,6 +164,7 @@ impl Stage {
             kit,
             shown,
             change: Change::None,
+            lyrics: None,
             failed,
         })
     }
@@ -259,11 +265,13 @@ impl Stage {
         &mut self,
         target: &Target<'_>,
         view: &wgpu::TextureView,
+        state: &State,
         (motion, changes, now): (&Motion, Changes, Instant),
     ) -> Result<(), Error> {
         if changes.cover || changes.stack {
             self.release_covers(&covers_on_show(motion));
         }
+        self.write_lyrics(target, state, motion, now)?;
         let mut encoder = target.device.create_command_encoder(&Default::default());
         let frame = (motion, changes, now);
         self.shown
@@ -285,6 +293,9 @@ impl Stage {
                 let share = (time / ROOM_FADE.as_secs_f64()).min(1.0);
                 room.present_over(&self.kit, &mut pass, smooth(share));
             }
+            if let Some(lyrics) = &self.lyrics {
+                lyrics.present(&self.kit, &mut pass);
+            }
         }
         if let Some(timer) = &mut self.kit.timer {
             timer.composited = redrawn;
@@ -292,6 +303,47 @@ impl Stage {
         }
         target.queue.submit([encoder.finish()]);
         Ok(())
+    }
+
+    /// Brings the lyrics up to date. They are drawn over the finished picture, so they cost no
+    /// redrawing of the room.
+    fn write_lyrics(
+        &mut self,
+        target: &Target<'_>,
+        state: &State,
+        motion: &Motion,
+        now: Instant,
+    ) -> Result<(), Error> {
+        if motion.lyrics.from.is_none() && motion.lyrics.to.is_none() {
+            self.lyrics = None;
+            return Ok(());
+        }
+        // Another room has another place for them. They fade out and in again on the way there.
+        let (room, visible) = match &self.change {
+            Change::Fading(room, start) => {
+                let time = now.saturating_duration_since(*start).as_secs_f64();
+                let share = (time / ROOM_FADE.as_secs_f64()).min(1.0);
+                let room = if share < 0.5 { &self.shown } else { room };
+                (room, smooth((2.0 * share - 1.0).abs()))
+            }
+            _ => (&self.shown, 1.0),
+        };
+        let style = &state.lyrics_style;
+        let page = place_lyrics(&room.fit, &room.look, style, target.size);
+        let opacity = style.opacity * visible as f32;
+        if self
+            .lyrics
+            .as_ref()
+            .is_none_or(|lyrics| !lyrics.has_paper(&page))
+        {
+            // The old one is freed first.
+            self.lyrics = None;
+        }
+        let lyrics = self
+            .lyrics
+            .get_or_insert_with(|| Lyrics::new(target, &self.kit, &page));
+        let frame = (&motion.lyrics, now);
+        lyrics.write(target, &self.kit, &page, opacity, frame, state.animate)
     }
 
     /// Lets go of covers that neither room shows any more.

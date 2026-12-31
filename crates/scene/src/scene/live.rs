@@ -46,9 +46,9 @@ pub struct Kit {
     pub pipelines: Pipelines,
     layout: wgpu::BindGroupLayout,
     tone_sampler: wgpu::Sampler,
-    art_sampler: wgpu::Sampler,
+    pub art_sampler: wgpu::Sampler,
     pub covers: Covers,
-    writer: Writer,
+    pub writer: Writer,
     pub timer: Option<Timer>,
 }
 
@@ -92,6 +92,7 @@ struct Bindings {
 
 pub struct LiveRoom {
     pub look: Look,
+    pub fit: Fit,
     drift: Drift,
     uniforms: Uniforms,
     uniform_buffer: wgpu::Buffer,
@@ -282,6 +283,7 @@ impl LiveRoom {
         Ok(Self {
             drift: Drift::new(&room.lights, light_clock),
             look,
+            fit: *fit,
             uniforms,
             uniform_buffer,
             layers,
@@ -580,7 +582,7 @@ impl LiveRoom {
         if self.words[layer] != *words {
             let mut pixels = writer.rasterise(words, &self.style)?;
             if self.style.margin > 0 {
-                pixels = with_edge(&pixels, &self.style);
+                pixels = with_edge(&pixels, self.style.width, self.style.margin);
             }
             let size = (self.style.width, self.style.height);
             write_layer(

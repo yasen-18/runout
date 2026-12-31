@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use runout_desktop::metrics::Usage;
-use runout_scene::Framing;
+use runout_scene::{Framing, Ink};
 use windows::Win32::System::Threading::{
     GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
 };
@@ -112,7 +112,29 @@ fn everything_can_be_done_from_the_keyboard() {
     assert!(settings().hide_cover_while_paused);
     window.press(VK_TAB);
     assert_eq!(window.focus(), Some(Action::ChoosePhoto));
-    // Neither removing a photo nor starting with Windows is possible here, so it goes around.
+    // Removing a photo is not possible here.
+    window.press(VK_TAB);
+    assert_eq!(window.focus(), Some(Action::Lyrics));
+    assert!(!window.is_enabled(Action::LyricsSize));
+    window.press(VK_SPACE);
+    assert!(settings().lyrics.on && window.is_enabled(Action::LyricsSize));
+    let mut lyrics = settings().lyrics;
+    for _ in 0..4 {
+        window.press(VK_TAB);
+        window.press(VK_RIGHT);
+    }
+    (lyrics.size, lyrics.transparency, lyrics.across, lyrics.down) = (1.05, 0.05, 0.02, 0.02);
+    window.press(VK_TAB);
+    window.press(VK_RIGHT);
+    lyrics.ink = Ink::Light;
+    window.press(VK_TAB);
+    window.press(VK_SPACE);
+    lyrics.neighbours = false;
+    window.press(VK_TAB);
+    window.press(VK_RIGHT);
+    lyrics.delay = 0.1;
+    assert_eq!(settings().lyrics, lyrics);
+    // Starting with Windows is not possible either, so it goes around.
     window.press(VK_TAB);
     assert_eq!(window.focus(), Some(Action::Player(Player::Automatic)));
     window.press(VK_RIGHT);

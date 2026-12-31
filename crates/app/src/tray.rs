@@ -55,6 +55,7 @@ const CLOSING_LIMIT: Duration = Duration::from_secs(2);
 const MENU_OPEN: usize = 1;
 const MENU_SETTINGS: usize = 2;
 const MENU_QUIT: usize = 3;
+const MENU_LYRICS: usize = 4;
 const MENU_SCENES: [(usize, SceneKind, &str); 3] = [
     (10, SceneKind::Day, "Daylight"),
     (11, SceneKind::Evening, "Evening"),
@@ -323,7 +324,7 @@ impl State {
 
     /// The number of the chosen entry, 0 for none.
     fn ask(&self, window: HWND) -> Result<usize> {
-        let chosen = self.board.store.get().scene;
+        let settings = self.board.store.get();
         // SAFETY: our own menu and window; the texts are copied by each call.
         unsafe {
             let menu = CreatePopupMenu()?;
@@ -331,18 +332,16 @@ impl State {
                 let add = |flags, id, text: &str| {
                     AppendMenuW(menu, MF_STRING | flags, id, &HSTRING::from(text))
                 };
+                let tick = |on| if on { MF_CHECKED } else { MF_STRING };
                 let line = || AppendMenuW(menu, MF_SEPARATOR, 0, None);
                 add(MF_STRING, MENU_OPEN, "Open Runout")?;
                 SetMenuDefaultItem(menu, MENU_OPEN as u32, 0)?;
                 line()?;
                 for (id, scene, name) in MENU_SCENES {
-                    let tick = if scene == chosen {
-                        MF_CHECKED
-                    } else {
-                        MF_STRING
-                    };
-                    add(tick, id, name)?;
+                    add(tick(scene == settings.scene), id, name)?;
                 }
+                line()?;
+                add(tick(settings.lyrics.on), MENU_LYRICS, "Lyrics")?;
                 line()?;
                 add(MF_STRING, MENU_SETTINGS, "Settings")?;
                 add(MF_STRING, MENU_QUIT, "Quit")
@@ -372,6 +371,11 @@ impl State {
         match choice {
             MENU_OPEN | MENU_SETTINGS => self.open_settings(),
             MENU_QUIT => (self.quit)(),
+            MENU_LYRICS => {
+                self.board
+                    .store
+                    .change(|settings| settings.lyrics.on ^= true);
+            }
             _ => {
                 if let Some((_, scene, _)) = MENU_SCENES.iter().find(|(id, ..)| *id == choice) {
                     self.board.store.change(|settings| settings.scene = *scene);

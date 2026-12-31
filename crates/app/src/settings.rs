@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -9,7 +10,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use runout_players::Choice;
-use runout_scene::{Framing, SceneKind};
+use runout_scene::{Framing, Ink, SceneKind};
 use windows::Data::Json::{JsonObject, JsonValue, JsonValueType};
 use windows::core::HSTRING;
 
@@ -24,8 +25,13 @@ const TRIES: u32 = 10;
 /// Until the next attempt to save if all of these failed.
 const PAUSE_AFTER_FAILURE: Duration = Duration::from_secs(10);
 
-pub const SMALLEST: f32 = 0.5;
-pub const LARGEST: f32 = 1.5;
+pub const SIZES: RangeInclusive<f32> = 0.5..=1.5;
+pub const LYRICS_SIZES: RangeInclusive<f32> = 0.5..=2.5;
+/// Never quite invisible, or it would look as if the lyrics were broken.
+pub const TRANSPARENCIES: RangeInclusive<f32> = 0.0..=0.9;
+pub const SHIFTS: RangeInclusive<f32> = -0.5..=0.5;
+/// In seconds.
+pub const DELAYS: RangeInclusive<f32> = -3.0..=3.0;
 
 /// The players the user can choose between.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,16 +52,47 @@ impl From<Player> for Choice {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lyrics {
+    pub on: bool,
+    pub size: f32,
+    pub transparency: f32,
+    /// How far from the usual place, in shares of the screen, to the right and down.
+    pub across: f32,
+    pub down: f32,
+    pub ink: Ink,
+    /// Also show the lines before and after the one being sung.
+    pub neighbours: bool,
+    /// In seconds. Positive shows the lines later.
+    pub delay: f32,
+}
+
+impl Default for Lyrics {
+    fn default() -> Self {
+        Self {
+            on: false,
+            size: 1.0,
+            transparency: 0.0,
+            across: 0.0,
+            down: 0.0,
+            ink: Ink::default(),
+            neighbours: true,
+            delay: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub scene: SceneKind,
     pub framing: Framing,
     pub background: bool,
-    /// `SMALLEST` to `LARGEST`. Used only without background.
+    /// Used only without background.
     pub size: f32,
     pub show_text: bool,
     pub hide_cover_while_paused: bool,
     pub photo: Option<PathBuf>,
+    pub lyrics: Lyrics,
     pub player: Player,
     /// Only in the file: Spotifast is normally found by itself.
     pub spotifast: Option<PathBuf>,
@@ -71,6 +108,7 @@ impl Default for Settings {
             show_text: true,
             hide_cover_while_paused: false,
             photo: None,
+            lyrics: Lyrics::default(),
             player: Player::default(),
             spotifast: None,
         }
@@ -92,6 +130,12 @@ const PLAYERS: [(&str, Player); 3] = [
     ("automatic", Player::Automatic),
     ("spotifast", Player::Spotifast),
     ("windows-media", Player::WindowsMedia),
+];
+
+const INKS: [(&str, Ink); 3] = [
+    ("automatic", Ink::Automatic),
+    ("light", Ink::Light),
+    ("dark", Ink::Dark),
 ];
 
 fn value_of<T: Copy>(words: &[(&str, T)], word: &str) -> Option<T> {
@@ -154,20 +198,37 @@ impl Settings {
         };
         let word = |name| fields.text(name).unwrap_or_default();
         let truth = |name, usual| fields.truth(name).unwrap_or(usual);
-        let size = fields.number("size").map(|size| size as f32);
+        let number = |name, range: RangeInclusive<f32>, usual| {
+            let number = fields.number(name).map(|number| number as f32);
+            number
+                .filter(|number| range.contains(number))
+                .unwrap_or(usual)
+        };
         Self {
             scene: value_of(&SCENES, &word("scene")).unwrap_or(usual.scene),
             framing: value_of(&FRAMINGS, &word("framing")).unwrap_or(usual.framing),
             background: truth("background", usual.background),
-            size: size
-                .filter(|size| (SMALLEST..=LARGEST).contains(size))
-                .unwrap_or(usual.size),
+            size: number("size", SIZES, usual.size),
             show_text: truth("show_text", usual.show_text),
             hide_cover_while_paused: truth(
                 "hide_cover_while_paused",
                 usual.hide_cover_while_paused,
             ),
             photo: fields.path("photo"),
+            lyrics: Lyrics {
+                on: truth("lyrics", usual.lyrics.on),
+                size: number("lyrics_size", LYRICS_SIZES, usual.lyrics.size),
+                transparency: number(
+                    "lyrics_transparency",
+                    TRANSPARENCIES,
+                    usual.lyrics.transparency,
+                ),
+                across: number("lyrics_across", SHIFTS, usual.lyrics.across),
+                down: number("lyrics_down", SHIFTS, usual.lyrics.down),
+                ink: value_of(&INKS, &word("lyrics_colour")).unwrap_or(usual.lyrics.ink),
+                neighbours: truth("lyrics_neighbours", usual.lyrics.neighbours),
+                delay: number("lyrics_delay", DELAYS, usual.lyrics.delay),
+            },
             player: value_of(&PLAYERS, &word("player")).unwrap_or(usual.player),
             spotifast: fields.path("spotifast"),
         }
@@ -176,18 +237,28 @@ impl Settings {
     pub fn to_json(&self) -> windows::core::Result<String> {
         let truth = JsonValue::CreateBooleanValue;
         // Whole percents, as in the window. A plain f32 would be written with stray digits.
-        let size = f64::from((self.size * 100.0).round()) / 100.0;
+        let number =
+            |value: f32| JsonValue::CreateNumberValue(f64::from((value * 100.0).round()) / 100.0);
+        let lyrics = &self.lyrics;
         let fields = [
             ("scene", text_json(word_for(&SCENES, &self.scene))?),
             ("framing", text_json(word_for(&FRAMINGS, &self.framing))?),
             ("background", truth(self.background)?),
-            ("size", JsonValue::CreateNumberValue(size)?),
+            ("size", number(self.size)?),
             ("show_text", truth(self.show_text)?),
             (
                 "hide_cover_while_paused",
                 truth(self.hide_cover_while_paused)?,
             ),
             ("photo", path_json(self.photo.as_ref())?),
+            ("lyrics", truth(lyrics.on)?),
+            ("lyrics_size", number(lyrics.size)?),
+            ("lyrics_transparency", number(lyrics.transparency)?),
+            ("lyrics_across", number(lyrics.across)?),
+            ("lyrics_down", number(lyrics.down)?),
+            ("lyrics_colour", text_json(word_for(&INKS, &lyrics.ink))?),
+            ("lyrics_neighbours", truth(lyrics.neighbours)?),
+            ("lyrics_delay", number(lyrics.delay)?),
             ("player", text_json(word_for(&PLAYERS, &self.player))?),
             ("spotifast", path_json(self.spotifast.as_ref())?),
         ];
@@ -404,6 +475,16 @@ mod tests {
             show_text: false,
             hide_cover_while_paused: true,
             photo: Some("C:\\Pictures\\Ёлка 1.jpg".into()),
+            lyrics: Lyrics {
+                on: true,
+                size: 1.35,
+                transparency: 0.4,
+                across: -0.22,
+                down: 0.13,
+                ink: Ink::Dark,
+                neighbours: false,
+                delay: -1.2,
+            },
             player: Player::WindowsMedia,
             spotifast: Some("D:\\spotifast.exe".into()),
         }
@@ -451,7 +532,7 @@ mod tests {
     #[test]
     fn each_bad_value_falls_back_alone() {
         let usual = Settings::default();
-        let cases: [(&str, Copy); 9] = [
+        let cases: [(&str, Copy); 17] = [
             ("scene", |to, from| to.scene = from.scene),
             ("framing", |to, from| to.framing = from.framing),
             ("background", |to, from| to.background = from.background),
@@ -461,6 +542,28 @@ mod tests {
                 to.hide_cover_while_paused = from.hide_cover_while_paused;
             }),
             ("photo", |to, from| to.photo.clone_from(&from.photo)),
+            ("lyrics", |to, from| to.lyrics.on = from.lyrics.on),
+            ("lyrics_size", |to, from| {
+                to.lyrics.size = from.lyrics.size;
+            }),
+            ("lyrics_transparency", |to, from| {
+                to.lyrics.transparency = from.lyrics.transparency;
+            }),
+            ("lyrics_across", |to, from| {
+                to.lyrics.across = from.lyrics.across;
+            }),
+            ("lyrics_down", |to, from| {
+                to.lyrics.down = from.lyrics.down;
+            }),
+            ("lyrics_colour", |to, from| {
+                to.lyrics.ink = from.lyrics.ink;
+            }),
+            ("lyrics_neighbours", |to, from| {
+                to.lyrics.neighbours = from.lyrics.neighbours;
+            }),
+            ("lyrics_delay", |to, from| {
+                to.lyrics.delay = from.lyrics.delay;
+            }),
             ("player", |to, from| to.player = from.player),
             ("spotifast", |to, from| {
                 to.spotifast.clone_from(&from.spotifast);
@@ -485,7 +588,7 @@ mod tests {
         }
         assert_eq!(Settings::from_json(&format!("\u{feff}{whole}")), unusual());
         // From a later version.
-        let more = whole.replacen('{', "{\"lyrics\": true,", 1);
+        let more = whole.replacen('{', "{\"smell\": true,", 1);
         assert_eq!(Settings::from_json(&more), unusual());
     }
 

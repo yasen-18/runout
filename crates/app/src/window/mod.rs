@@ -9,6 +9,7 @@ mod draw;
 mod layout;
 mod photo;
 pub mod picture;
+mod sliders;
 #[cfg(test)]
 mod tests;
 
@@ -60,9 +61,9 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::board::{Board, WM_CHANGED, WM_COME_FORWARD};
 use crate::log;
-use crate::settings::{LARGEST, SMALLEST};
 use draw::{GROUND, Look, Painter, Shown};
 use layout::{Action, Area, Control, HEIGHT, Kind, WIDTH};
+use sliders::Scale;
 
 const CLASS: PCWSTR = w!("RunoutSettings");
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(
@@ -360,11 +361,10 @@ impl Window {
                     None,
                 )
             }?;
-            if control.kind == Kind::Slider {
-                let range = (SMALLEST * 100.0) as isize | ((LARGEST * 100.0) as isize) << 16;
-                send(handle, TBM_SETRANGE, 0, range);
-                send(handle, TBM_SETLINESIZE, 0, 5);
-                send(handle, TBM_SETPAGESIZE, 0, 10);
+            if let Some(scale) = Scale::of(control.action) {
+                send(handle, TBM_SETRANGE, 0, (scale.steps() as isize) << 16);
+                send(handle, TBM_SETLINESIZE, 0, scale.step as isize);
+                send(handle, TBM_SETPAGESIZE, 0, 2 * scale.step as isize);
             }
             handles.push(handle);
         }
@@ -482,9 +482,10 @@ impl Window {
                     send(handle, BM_SETCHECK, check.0 as usize, 0);
                 }
                 Kind::Slider => {
-                    let percent = (shown.settings.size * 100.0).round() as isize;
-                    if send(handle, TBM_GETPOS, 0, 0) != percent {
-                        send(handle, TBM_SETPOS, 1, percent);
+                    let value = sliders::value(&shown.settings, control.action);
+                    let step = Scale::of(control.action).map_or(0, |scale| scale.step_for(value));
+                    if send(handle, TBM_GETPOS, 0, 0) != step as isize {
+                        send(handle, TBM_SETPOS, 1, step as isize);
                     }
                 }
                 Kind::Button => {}
@@ -510,9 +511,19 @@ impl Window {
             Action::HideCover => {
                 store.change(|settings| settings.hide_cover_while_paused ^= true);
             }
-            Action::Size => {
-                let percent = send(handle, TBM_GETPOS, 0, 0);
-                store.change(|settings| settings.size = percent as f32 / 100.0);
+            Action::Lyrics => store.change(|settings| settings.lyrics.on ^= true),
+            Action::LyricsColour(ink) => store.change(|settings| settings.lyrics.ink = ink),
+            Action::LyricsNeighbours => {
+                store.change(|settings| settings.lyrics.neighbours ^= true);
+            }
+            Action::Size
+            | Action::LyricsSize
+            | Action::LyricsTransparency
+            | Action::LyricsAcross
+            | Action::LyricsDown
+            | Action::LyricsDelay => {
+                let step = send(handle, TBM_GETPOS, 0, 0) as i32;
+                store.change(|settings| sliders::set(settings, control.action, step));
             }
             Action::ChoosePhoto => self.choose_photo(),
             Action::ClearPhoto => {

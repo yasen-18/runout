@@ -1,4 +1,4 @@
-//! Title and artist, drawn once per change with DirectWrite.
+//! Draws text with DirectWrite, and title and artist in particular, once per change.
 
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -6,14 +6,15 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
-    ID2D1Factory,
+    ID2D1Factory, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextLayout,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
+    IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
@@ -108,77 +109,74 @@ impl Writer {
 
     /// How much of each pixel is text, one byte each, top row first.
     pub fn rasterise(&self, words: &Words, style: &Style) -> Result<Vec<u8>, Error> {
-        let (width, height) = (style.width, style.height);
-        let mut pixels = vec![0u8; width as usize * height as usize * 4];
-        let title = tidy(&words.title);
-        let artist = tidy(&words.artist);
-        if !(title.is_empty() && artist.is_empty()) {
-            let margin = style.margin as f32;
-            let split = title_height(style.title);
-            // SAFETY: plain COM calls on live objects that all stay on this thread; every structure
-            // passed by reference outlives its call.
-            unsafe {
-                let bitmap = self.imaging.CreateBitmap(
-                    width,
-                    height,
-                    &GUID_WICPixelFormat32bppPBGRA,
-                    WICBitmapCacheOnLoad,
-                )?;
-                let target = self.drawing.CreateWicBitmapRenderTarget(
-                    &bitmap,
-                    &D2D1_RENDER_TARGET_PROPERTIES {
-                        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                        },
-                        dpiX: 96.0,
-                        dpiY: 96.0,
-                        ..Default::default()
-                    },
-                )?;
-                target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                target.BeginDraw();
-                target.Clear(None);
-                for (text, font, weight, strength, top) in [
-                    (
-                        &title,
-                        style.title,
-                        DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                        style.strength.0,
-                        margin,
-                    ),
-                    (
-                        &artist,
-                        style.artist,
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        style.strength.1,
-                        margin + split,
-                    ),
-                ] {
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let layout = line(
-                        &self.writer,
-                        text,
-                        font,
-                        weight,
-                        width as f32 - 2.0 * margin,
-                    )?;
-                    let colour = D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: strength,
-                    };
-                    let brush = target.CreateSolidColorBrush(&colour, None)?;
-                    let origin = Vector2 { X: margin, Y: top };
-                    target.DrawTextLayout(origin, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        let margin = style.margin as f32;
+        let split = title_height(style.title);
+        let lines = [
+            (
+                tidy(&words.title),
+                style.title,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                style.strength.0,
+                margin,
+            ),
+            (
+                tidy(&words.artist),
+                style.artist,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                style.strength.1,
+                margin + split,
+            ),
+        ];
+        self.canvas((style.width, style.height), |canvas| {
+            for (text, font, weight, strength, top) in &lines {
+                if text.is_empty() {
+                    continue;
                 }
-                target.EndDraw(None, None)?;
-                bitmap.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
+                let width = style.width as f32 - 2.0 * margin;
+                let layout = line(&self.writer, text, *font, *weight, width)?;
+                canvas.text(&layout, Vector2 { X: margin, Y: *top }, *strength)?;
             }
+            Ok(())
+        })
+    }
+
+    /// Runs `draw` on empty paper and returns how much of each pixel it covered.
+    pub(crate) fn canvas(
+        &self,
+        (width, height): (u32, u32),
+        draw: impl FnOnce(&Canvas) -> Result<(), Error>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        // SAFETY: plain COM calls on live objects that all stay on this thread; every structure
+        // passed by reference outlives its call.
+        unsafe {
+            let bitmap = self.imaging.CreateBitmap(
+                width,
+                height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnLoad,
+            )?;
+            let target = self.drawing.CreateWicBitmapRenderTarget(
+                &bitmap,
+                &D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                },
+            )?;
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            target.BeginDraw();
+            target.Clear(None);
+            let canvas = Canvas(target);
+            let drawn = draw(&canvas);
+            canvas.0.EndDraw(None, None)?;
+            drawn?;
+            bitmap.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
         }
         Ok(pixels
             .as_chunks::<4>()
@@ -187,16 +185,61 @@ impl Writer {
             .map(|pixel| pixel[3])
             .collect())
     }
+
+    /// Centred text that goes on in the next row where it does not fit.
+    pub(crate) fn paragraph(
+        &self,
+        text: &str,
+        font: f32,
+        weight: DWRITE_FONT_WEIGHT,
+        width: f32,
+    ) -> Result<IDWriteTextLayout, Error> {
+        let text_units: Vec<u16> = text.encode_utf16().collect();
+        let format = format(&self.writer, text, font, weight)?;
+        // SAFETY: plain COM calls on live objects; the text outlives the call that copies it. The
+        // height only matters for text aligned to the bottom.
+        unsafe {
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            Ok(self
+                .writer
+                .CreateTextLayout(&text_units, &format, width, 10_000.0)?)
+        }
+    }
+}
+
+/// White on nothing.
+pub(crate) struct Canvas(ID2D1RenderTarget);
+
+impl Canvas {
+    pub fn text(
+        &self,
+        layout: &IDWriteTextLayout,
+        corner: Vector2,
+        strength: f32,
+    ) -> Result<(), Error> {
+        let white = D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: strength,
+        };
+        // SAFETY: live objects, between `BeginDraw` and `EndDraw` of `Writer::canvas`.
+        unsafe {
+            let brush = self.0.CreateSolidColorBrush(&white, None)?;
+            self.0
+                .DrawTextLayout(corner, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        Ok(())
+    }
 }
 
 /// Text and the soft edge around it, two bytes a pixel.
-pub fn with_edge(text: &[u8], style: &Style) -> Vec<u8> {
-    let width = style.width as usize;
+pub fn with_edge(text: &[u8], width: u32, margin: u32) -> Vec<u8> {
     // Three passes of a plain average come close to a true blur.
-    let reach = (style.margin / 5).max(1) as usize;
+    let reach = (margin / 5).max(1) as usize;
     let mut edge: Vec<f32> = text.iter().map(|value| f32::from(*value)).collect();
     for _ in 0..3 {
-        edge = blurred(&edge, width, reach);
+        edge = blurred(&edge, width as usize, reach);
     }
     text.iter()
         .zip(edge)
@@ -205,19 +248,41 @@ pub fn with_edge(text: &[u8], style: &Style) -> Vec<u8> {
 }
 
 /// Averages over `2 * reach + 1` pixels in both directions. Beyond the picture is nothing.
+/// Keeps running sums, so a wide blur takes no longer than a narrow one.
 fn blurred(pixels: &[f32], width: usize, reach: usize) -> Vec<f32> {
     let height = pixels.len() / width;
     let share = 1.0 / (2 * reach + 1) as f32;
-    let line = |at: usize, length: usize, value: &dyn Fn(usize) -> f32| {
-        let near = at.saturating_sub(reach)..(at + reach + 1).min(length);
-        near.map(value).sum::<f32>() * share
+    let mut across = vec![0.0; pixels.len()];
+    for (from, to) in pixels.chunks(width).zip(across.chunks_mut(width)) {
+        let mut sum: f32 = from.iter().take(reach).sum();
+        for (x, to) in to.iter_mut().enumerate() {
+            sum += from.get(x + reach).unwrap_or(&0.0);
+            *to = sum * share;
+            sum -= x.checked_sub(reach).map_or(0.0, |x| from[x]);
+        }
+    }
+    // Whole rows at a time, which is how they lie in memory.
+    let row = |y: usize| &across[y * width..(y + 1) * width];
+    let mut sums = vec![0.0; width];
+    let add = |sums: &mut [f32], y: usize, sign: f32| {
+        for (sum, value) in sums.iter_mut().zip(row(y)) {
+            *sum += sign * value;
+        }
     };
-    let across: Vec<f32> = (0..pixels.len())
-        .map(|i| line(i % width, width, &|x| pixels[i - i % width + x]))
-        .collect();
-    (0..pixels.len())
-        .map(|i| line(i / width, height, &|y| across[y * width + i % width]))
-        .collect()
+    for y in 0..reach.min(height) {
+        add(&mut sums, y, 1.0);
+    }
+    let mut both = Vec::with_capacity(pixels.len());
+    for y in 0..height {
+        if y + reach < height {
+            add(&mut sums, y + reach, 1.0);
+        }
+        both.extend(sums.iter().map(|sum| (sum * share).max(0.0)));
+        if let Some(gone) = y.checked_sub(reach) {
+            add(&mut sums, gone, -1.0);
+        }
+    }
+    both
 }
 
 /// One line, centred, ending in an ellipsis if it does not fit.
@@ -229,7 +294,29 @@ fn line(
     width: f32,
 ) -> Result<IDWriteTextLayout, Error> {
     let text_units: Vec<u16> = text.encode_utf16().collect();
+    let format = format(writer, text, font, weight)?;
     // SAFETY: plain COM calls on live objects; strings and structures outlive the calls.
+    unsafe {
+        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        let ellipsis = writer.CreateEllipsisTrimmingSign(&format)?;
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            ..Default::default()
+        };
+        format.SetTrimming(&trimming, &ellipsis)?;
+        Ok(writer.CreateTextLayout(&text_units, &format, width, title_height(font))?)
+    }
+}
+
+/// Centred, in the direction `text` is read.
+fn format(
+    writer: &IDWriteFactory,
+    text: &str,
+    font: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> Result<IDWriteTextFormat, Error> {
+    // SAFETY: plain COM calls on live objects with static strings.
     unsafe {
         // Scripts missing from this font come from the system's fallback fonts. Before Windows 11
         // the whole font falls back.
@@ -242,24 +329,16 @@ fn line(
             font,
             w!(""),
         )?;
-        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-        format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         if reads_right_to_left(text) {
             format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
         }
-        let ellipsis = writer.CreateEllipsisTrimmingSign(&format)?;
-        let trimming = DWRITE_TRIMMING {
-            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-            ..Default::default()
-        };
-        format.SetTrimming(&trimming, &ellipsis)?;
-        Ok(writer.CreateTextLayout(&text_units, &format, width, title_height(font))?)
+        Ok(format)
     }
 }
 
 /// One line without control characters, short enough to lay out quickly.
-fn tidy(text: &str) -> String {
+pub(crate) fn tidy(text: &str) -> String {
     text.chars()
         .map(|c| {
             if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
@@ -349,7 +428,7 @@ mod tests {
         };
         let writer = Writer::new().expect("writer");
         let text = writer.rasterise(&words, &style).expect("text");
-        let both = with_edge(&text, &style);
+        let both = with_edge(&text, style.width, style.margin);
         assert_eq!(both.len(), text.len() * 2);
         let width = style.width as usize;
         let strongest = |at: &dyn Fn(usize, usize) -> bool| {

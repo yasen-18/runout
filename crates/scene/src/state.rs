@@ -133,6 +133,51 @@ impl Look {
     }
 }
 
+/// The part of a song's text that is on show. Empty lines leave their place free.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Verse {
+    pub before: String,
+    /// Being sung now.
+    pub line: String,
+    pub after: String,
+}
+
+/// The colour of the lyrics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ink {
+    /// Whichever suits the room.
+    #[default]
+    Automatic,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LyricsStyle {
+    /// 1 is the usual size of the letters.
+    pub size: f32,
+    /// 0 to 1.
+    pub opacity: f32,
+    /// How far they are from their usual place in the room, in shares of the screen, to the right
+    /// and down.
+    pub shift: (f32, f32),
+    pub ink: Ink,
+    /// Whether to show the lines before and after the current one.
+    pub neighbours: bool,
+}
+
+impl Default for LyricsStyle {
+    fn default() -> Self {
+        Self {
+            size: 1.0,
+            opacity: 1.0,
+            shift: (0.0, 0.0),
+            ink: Ink::default(),
+            neighbours: true,
+        }
+    }
+}
+
 /// Pictures are compared by `Arc`, not by content, so reuse the same `Arc` for the same cover.
 #[derive(Clone, Debug)]
 pub struct State {
@@ -149,6 +194,8 @@ pub struct State {
     pub look: Look,
     /// Whether to write title and artist into the picture.
     pub show_text: bool,
+    pub lyrics: Option<Arc<Verse>>,
+    pub lyrics_style: LyricsStyle,
 }
 
 impl Default for State {
@@ -163,6 +210,8 @@ impl Default for State {
             drift_light: true,
             look: Look::default(),
             show_text: true,
+            lyrics: None,
+            lyrics_style: LyricsStyle::default(),
         }
     }
 }

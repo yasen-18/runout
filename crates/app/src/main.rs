@@ -9,6 +9,8 @@ mod board;
 mod director;
 mod instance;
 mod log;
+mod lookup;
+mod lyrics;
 mod options;
 mod settings;
 mod show;

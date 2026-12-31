@@ -1,11 +1,13 @@
-//! Where title and artist go: on a quiet part of the picture, clear of the art and the taskbar.
+//! Where title, artist and lyrics go: on a quiet part of the picture, clear of the art and the
+//! taskbar.
 
 use glam::DVec2;
 
 use crate::geometry::{Fit, Quad};
 use crate::room::Room;
-use crate::state::{Framing, Look, SceneKind};
+use crate::state::{Framing, Ink, Look, LyricsStyle, SceneKind};
 use crate::text::Style;
+use crate::verse::Paper;
 
 /// Share of the screen's height kept free below the text, for the taskbar.
 const BOTTOM_MARGIN: f64 = 0.045;
@@ -160,6 +162,71 @@ fn appearance(look: &Look, screen: (u32, u32)) -> (Style, [f32; 4]) {
         SceneKind::Evening => (style, [0.95, 0.80, 0.64, 0.0]),
         SceneKind::Day => (dark, [0.10, 0.05, 0.02, 0.0]),
         SceneKind::Turntable => (stronger, [0.95, 0.80, 0.64, 0.0]),
+    }
+}
+
+/// Lyrics on the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Page {
+    /// Top left corner in pixels. It may be beyond the screen, where the paper is empty.
+    pub corner: (i32, i32),
+    pub paper: Paper,
+    /// Red, green, blue as shown, and how strong the soft edge around the letters is.
+    pub ink: [f32; 4],
+    /// The colour of that edge.
+    pub edge: [f32; 3],
+}
+
+/// The middle of the lyrics and how wide they may be, in shares of the room: on the wall between
+/// the things, or on the wood behind the deck.
+fn wall(look: &Look) -> (DVec2, f64) {
+    match (look.scene, look.framing) {
+        (SceneKind::Turntable, _) => (DVec2::new(0.5, 0.075), 0.8),
+        (_, Framing::Wide) => (DVec2::new(0.525, 0.375), 0.45),
+        (_, Framing::Mid) => (DVec2::new(0.575, 0.29), 0.44),
+        (_, Framing::Close) => (DVec2::new(0.47, 0.095), 0.52),
+    }
+}
+
+pub fn place_lyrics(fit: &Fit, look: &Look, style: &LyricsStyle, screen: (u32, u32)) -> Page {
+    let screen = DVec2::new(f64::from(screen.0), f64::from(screen.1));
+    let size = f64::from(style.size);
+    let font = (screen.y * 0.031 * size).max(8.0);
+    let (middle, share) = wall(look);
+    let shift = DVec2::new(f64::from(style.shift.0), f64::from(style.shift.1));
+    let middle = fit.place(middle) + shift * screen;
+
+    // Near an edge of the screen the lines are shorter instead of running over it.
+    let least = (font * 8.0).min(screen.x * 0.9);
+    let across = middle.x.clamp(least / 2.0, screen.x - least / 2.0);
+    let room = 2.0 * across.min(screen.x - across) * 0.96;
+    let width = (fit.length(share).max(screen.x * 0.3) * size.max(1.0))
+        .min(room)
+        .max(least);
+    let reach = Paper::usual_reach(font, style.neighbours) + screen.y * TOP_MARGIN / 2.0;
+    let lowest = screen.y * (1.0 - BOTTOM_MARGIN) - reach;
+    let down = middle.y.min(lowest).max(reach);
+
+    let paper = Paper::new(width, font, style.neighbours);
+    let half = DVec2::new(f64::from(paper.width), f64::from(paper.height)) / 2.0;
+    let corner = (DVec2::new(across, down) - half).round();
+    let light = match style.ink {
+        Ink::Automatic => !(look.background && look.scene == SceneKind::Day),
+        Ink::Light => true,
+        Ink::Dark => false,
+    };
+    // Nobody knows what is behind things without a background.
+    let strength = if look.background { 0.45 } else { 0.75 };
+    let (ink, edge) = if light {
+        ([1.0, 0.95, 0.88, strength], [0.05, 0.02, 0.01])
+    } else {
+        ([0.13, 0.07, 0.03, strength], [1.0, 0.96, 0.90])
+    };
+    Page {
+        corner: (corner.x as i32, corner.y as i32),
+        paper,
+        ink,
+        edge,
     }
 }
 

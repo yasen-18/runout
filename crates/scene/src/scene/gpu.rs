@@ -35,6 +35,7 @@ pub struct Pipelines {
     /// As `room_over`.
     pub fade: wgpu::RenderPipeline,
     pub text: wgpu::RenderPipeline,
+    pub lyrics: wgpu::RenderPipeline,
 }
 
 impl Pipelines {
@@ -103,6 +104,7 @@ impl Pipelines {
             copy: make("vertex", "fragment_copy", Some(&copying), format, None),
             fade: make("vertex", "fragment_copy", Some(&copying), format, partly),
             text: make("vertex", "fragment_text", None, format, over),
+            lyrics: make("vertex", "fragment_lyrics", None, format, over),
         }
     }
 }

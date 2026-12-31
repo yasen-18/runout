@@ -1,16 +1,18 @@
 //! What is in the settings window and where. Lengths are in units of 1/96 inch.
 
-use runout_scene::{Framing, SceneKind};
+use runout_scene::{Framing, Ink, SceneKind};
 
 use crate::settings::Player;
 
 pub const WIDTH: f32 = 640.0;
-pub const HEIGHT: f32 = 656.0;
+pub const HEIGHT: f32 = 1012.0;
 const EDGE: f32 = 24.0;
 const INNER: f32 = WIDTH - 2.0 * EDGE;
 
 const ROWS_TOP: f32 = 320.0;
 const ROW: f32 = 40.0;
+const LYRICS_TOP: f32 = ROWS_TOP + 6.0 * ROW + 16.0;
+const LAST_TOP: f32 = LYRICS_TOP + 8.0 * ROW + 16.0;
 /// Buttons are a little lower than their row, so that they do not touch.
 const BUTTON: f32 = 32.0;
 const GAP: f32 = 8.0;
@@ -52,8 +54,9 @@ const BESIDE_COVER: f32 = 148.0;
 pub const TITLE: Area = Area::new(BESIDE_COVER, 18.0, WIDTH - EDGE - BESIDE_COVER, 26.0);
 pub const ARTIST: Area = Area::new(BESIDE_COVER, 43.0, TITLE.w, 21.0);
 pub const SOURCE: Area = Area::new(BESIDE_COVER, 65.0, TITLE.w, 18.0);
-pub const LINES: [f32; 2] = [142.0, 312.0];
-pub const NETWORK: Area = Area::new(EDGE, ROWS_TOP + 7.0 * ROW + 10.0, INNER, 36.0);
+/// Between the parts of the window.
+pub const LINES: [f32; 4] = [142.0, 312.0, LYRICS_TOP - 8.0, LAST_TOP - 8.0];
+pub const NETWORK: Area = Area::new(EDGE, LAST_TOP + ROW + 6.0, INNER, 52.0);
 
 /// How much of a scene's card is picture; its name is below.
 pub const CARD_PICTURE: f32 = 116.0;
@@ -66,20 +69,76 @@ pub enum Row {
     ShowText,
     HideCover,
     Photo,
+    Lyrics,
+    LyricsSize,
+    LyricsTransparency,
+    LyricsAcross,
+    LyricsDown,
+    LyricsColour,
+    LyricsNeighbours,
+    LyricsDelay,
     Startup,
 }
 
 impl Row {
     pub const fn area(self) -> Area {
-        Area::new(EDGE, ROWS_TOP + self as u32 as f32 * ROW, INNER, ROW)
+        let gaps = match self {
+            Row::Startup => 2,
+            _ if self as u32 >= Row::Lyrics as u32 => 1,
+            _ => 0,
+        };
+        let top = ROWS_TOP + self as u32 as f32 * ROW + gaps as f32 * 16.0;
+        Area::new(EDGE, top, INNER, ROW)
+    }
+
+    /// Where the slider goes in a row that has one.
+    const fn slider(self) -> Area {
+        let row = self.area();
+        let value = self.value();
+        Area::new(300.0, row.y + (ROW - BUTTON) / 2.0, value.x - 300.0, BUTTON)
+    }
+
+    /// For the text at the right end of a row with a slider.
+    pub const fn value(self) -> Area {
+        let row = self.area();
+        Area::new(WIDTH - EDGE - 88.0, row.y, 88.0, row.h)
     }
 }
 
-/// For the text at the right end of the size row.
-pub const PERCENT: Area = {
-    let row = Row::Size.area();
-    Area::new(WIDTH - EDGE - 48.0, row.y, 48.0, row.h)
-};
+/// The rows with a slider and what they are called.
+pub const SLIDERS: [(Row, Action, &str, &str); 6] = [
+    (Row::Size, Action::Size, "Size", "Size"),
+    (
+        Row::LyricsSize,
+        Action::LyricsSize,
+        "Text size",
+        "Lyrics: text size",
+    ),
+    (
+        Row::LyricsTransparency,
+        Action::LyricsTransparency,
+        "Transparency",
+        "Lyrics: transparency",
+    ),
+    (
+        Row::LyricsAcross,
+        Action::LyricsAcross,
+        "Left or right",
+        "Lyrics: further left or right",
+    ),
+    (
+        Row::LyricsDown,
+        Action::LyricsDown,
+        "Up or down",
+        "Lyrics: further up or down",
+    ),
+    (
+        Row::LyricsDelay,
+        Action::LyricsDelay,
+        "Timing",
+        "Lyrics: earlier or later",
+    ),
+];
 
 /// Where remarks beside a row's title start.
 pub const NOTES: f32 = 220.0;
@@ -101,6 +160,14 @@ pub enum Action {
     HideCover,
     ChoosePhoto,
     ClearPhoto,
+    Lyrics,
+    LyricsSize,
+    LyricsTransparency,
+    LyricsAcross,
+    LyricsDown,
+    LyricsColour(Ink),
+    LyricsNeighbours,
+    LyricsDelay,
     Startup,
 }
 
@@ -210,20 +277,16 @@ pub fn controls() -> Vec<Control> {
         Row::HideBackground,
         "Hide the background",
     ));
-    let size_row = Row::Size.area();
-    controls.push(Control {
-        action: Action::Size,
+    let slider = |(row, action, _, name): (Row, Action, _, _)| Control {
+        action,
         kind: Kind::Slider,
         label: "",
-        name: "Size in percent",
-        area: Area::new(
-            332.0,
-            size_row.y + (ROW - BUTTON) / 2.0,
-            PERCENT.x - 332.0,
-            BUTTON,
-        ),
+        name,
+        area: row.slider(),
         starts_group: true,
-    });
+    };
+    let [size, lyrics_size, transparency, across, down, delay] = SLIDERS.map(slider);
+    controls.push(size);
     controls.push(switch(
         Action::ShowText,
         Row::ShowText,
@@ -257,6 +320,29 @@ pub fn controls() -> Vec<Control> {
             starts_group: true,
         });
     }
+    controls.push(switch(Action::Lyrics, Row::Lyrics, "Show lyrics"));
+    controls.extend([lyrics_size, transparency, across, down]);
+    let inks = [
+        (Ink::Automatic, "Automatic", "Lyrics: automatic colour"),
+        (Ink::Light, "Light", "Lyrics: light"),
+        (Ink::Dark, "Dark", "Lyrics: dark"),
+    ];
+    for (i, (ink, label, name)) in inks.into_iter().enumerate() {
+        controls.push(Control {
+            action: Action::LyricsColour(ink),
+            kind: Kind::Radio,
+            label,
+            name,
+            area: from_the_right(Row::LyricsColour, 2 - i, 92.0),
+            starts_group: i == 0,
+        });
+    }
+    controls.push(switch(
+        Action::LyricsNeighbours,
+        Row::LyricsNeighbours,
+        "Also show the lines around it",
+    ));
+    controls.push(delay);
     controls.push(switch(Action::Startup, Row::Startup, "Start with Windows"));
     controls
 }
@@ -300,7 +386,9 @@ mod tests {
     fn nothing_overlaps_or_leaves_the_window() {
         let controls = controls();
         let mut areas: Vec<Area> = controls.iter().map(|control| control.area).collect();
-        areas.extend([COVER, TITLE, SOURCE, PERCENT, PHOTO_NAME, NETWORK]);
+        areas.extend([COVER, TITLE, SOURCE, PHOTO_NAME, NETWORK]);
+        areas.extend(SLIDERS.map(|(row, ..)| row.value()));
+        areas.extend(LINES.map(|y| Area::new(EDGE, y, INNER, 1.0)));
         for (i, a) in areas.iter().enumerate() {
             assert!(a.x >= EDGE && a.right() <= WIDTH - EDGE + 0.01, "{a:?}");
             assert!(a.y >= 0.0 && a.bottom() <= HEIGHT, "{a:?}");

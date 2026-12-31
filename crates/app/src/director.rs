@@ -10,13 +10,17 @@ use std::time::Instant;
 use runout_desktop::Waker;
 use runout_players::smtc::{AppFilter, SmtcSource};
 use runout_players::spotifast::SpotifastSource;
-use runout_players::{Art, Choice, Event, PlayerSource, Players, Reading, SourceId};
-use runout_scene::{Handle, Look, Picture};
+use runout_players::{
+    Art, Choice, Event, PlayerSource, Players, Reading, Snapshot, SourceId, Track,
+};
+use runout_scene::{Handle, Look, LyricsStyle, Picture, State};
 
 use crate::art::{Failure, Loader};
 use crate::assets;
 use crate::board::{Board, Playing, player_name};
 use crate::log;
+use crate::lookup;
+use crate::lyrics::{Follower, Song};
 use crate::settings::Settings;
 use crate::show::{Show, looks_same};
 use crate::system;
@@ -25,6 +29,7 @@ pub enum Message {
     Player(Event),
     Cover(Art, Result<Arc<Picture>, Failure>),
     Photo(Art, Result<Arc<Picture>, Failure>),
+    Lyrics(Track, Result<Option<Song>, Failure>),
     /// The user changed something.
     Settings,
     /// The renderers have been replaced.
@@ -128,6 +133,8 @@ struct Worker {
     loader: Loader,
     photo_loader: Loader,
     photo_failed: bool,
+    lyrics: Follower,
+    lyrics_loader: lookup::Loader,
     messages: mpsc::Sender<Message>,
     room: Handle,
     wake: Box<dyn Fn()>,
@@ -154,6 +161,8 @@ impl Worker {
             loader: Loader::default(),
             photo_loader: Loader::default(),
             photo_failed: false,
+            lyrics: Follower::default(),
+            lyrics_loader: lookup::Loader::default(),
             messages,
             room,
             wake,
@@ -165,14 +174,17 @@ impl Worker {
 
     fn run(mut self, inbox: &mpsc::Receiver<Message>) {
         self.follow_settings();
-        let mut shown = self.show.state(Instant::now());
+        let mut shown = self.state(Instant::now());
         self.room.set(shown.clone());
         loop {
             let now = Instant::now();
             if let Some(art) = self.show.next_load(now) {
                 self.load(art);
             }
-            let state = self.show.state(now);
+            if let Some(track) = self.lyrics.next_load(now) {
+                self.load_lyrics(track);
+            }
+            let state = self.state(now);
             if !looks_same(&state, &shown) {
                 if state.spinning != shown.spinning {
                     log::write(if state.spinning {
@@ -193,7 +205,9 @@ impl Worker {
                 photo_failed: self.photo_failed,
             });
 
-            let message = match self.show.next_change(now) {
+            let next_line = self.lyrics.next_change(self.snapshot(), now);
+            let next = self.show.next_change(now).into_iter().chain(next_line);
+            let message = match next.min() {
                 Some(at) => inbox.recv_timeout(at.saturating_duration_since(Instant::now())),
                 None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
@@ -203,6 +217,32 @@ impl Worker {
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
+    }
+
+    fn snapshot(&self) -> Option<&Snapshot> {
+        self.players.current().map(|reading| &reading.snapshot)
+    }
+
+    fn state(&self, now: Instant) -> State {
+        let lyrics = &self.settings.lyrics;
+        State {
+            lyrics: self.lyrics.verse(self.snapshot(), now).map(Arc::new),
+            lyrics_style: LyricsStyle {
+                size: lyrics.size,
+                opacity: 1.0 - lyrics.transparency,
+                shift: (lyrics.across, lyrics.down),
+                ink: lyrics.ink,
+                neighbours: lyrics.neighbours,
+            },
+            ..self.show.state(now)
+        }
+    }
+
+    fn load_lyrics(&mut self, track: Track) {
+        let messages = self.messages.clone();
+        self.lyrics_loader.load(track, move |track, result| {
+            let _ = messages.send(Message::Lyrics(track, result));
+        });
     }
 
     fn take(&mut self, message: Message) {
@@ -234,6 +274,16 @@ impl Worker {
                 self.show.loaded(&art, result, now);
             }
             Message::Photo(art, result) => self.hang_photo(&art, result),
+            Message::Lyrics(track, result) => {
+                match &result {
+                    Ok(Some(song)) => log::write(&format!("lyrics: {} lines", song.len())),
+                    Ok(None) => log::write("lyrics: none for this song"),
+                    Err(Failure::Permanent(why) | Failure::Temporary(why)) => {
+                        log::write(&format!("lyrics: {why}"));
+                    }
+                }
+                self.lyrics.loaded(&track, result, now);
+            }
             Message::Settings => self.follow_settings(),
             // New renderers start with the current state, so there is nothing to catch up on.
             Message::Waker(waker) => self.wake = Box::new(move || waker.wake()),
@@ -256,6 +306,8 @@ impl Worker {
         self.players.refresh();
         let current = self.players.current();
         self.show.read(current, self.players.readings(), now);
+        self.lyrics
+            .read(current.map(|reading| &reading.snapshot), now);
         let source = current.map(|reading: &Reading| &reading.source);
         if source != self.source.as_ref() {
             self.source = source.cloned();
@@ -271,6 +323,7 @@ impl Worker {
             self.read_players(Instant::now());
         }
         self.show.set_show_text(new.show_text);
+        self.lyrics.set(new.lyrics.on, new.lyrics.delay);
         self.show
             .set_hide_cover_while_paused(new.hide_cover_while_paused);
         let choices = |s: &Settings| (s.scene, s.framing, s.background, s.size);
@@ -385,8 +438,8 @@ mod tests {
     use super::*;
     use crate::settings::{Player, Store};
     use crate::startup::Startup;
-    use runout_players::{PlayState, Snapshot, Track};
-    use runout_scene::{Framing, SceneKind, State};
+    use runout_players::PlayState;
+    use runout_scene::{Framing, SceneKind};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
@@ -498,6 +551,38 @@ mod tests {
                 ..Snapshot::stopped(Instant::now())
             },
         }]
+    }
+
+    #[test]
+    fn lyrics_follow_the_song_as_long_as_they_are_wanted() {
+        let stage = Stage::new();
+        stage.board.store.change(|settings| {
+            settings.lyrics.on = true;
+            settings.lyrics.transparency = 0.25;
+        });
+        stage.say(reading("One", PlayState::Playing, &Art::None));
+        let song = Song::parse("[00:00.90]paper lanterns\n[00:01.60]drifting").expect("a song");
+        let track = Track {
+            title: "One".into(),
+            ..Track::default()
+        };
+        // Before the worker would go online for it.
+        stage
+            .messages
+            .send(Message::Lyrics(track, Ok(Some(song))))
+            .expect("sent");
+        let line = |state: &State| state.lyrics.as_ref().map(|verse| verse.line.clone());
+        stage.wait_for(|state| line(state).as_deref() == Some("♪"));
+        let state = stage.wait_for(|state| line(state).as_deref() == Some("paper lanterns"));
+        assert_eq!(state.lyrics_style.opacity, 0.75);
+        // Nothing but the time makes the next one come.
+        stage.wait_for(|state| line(state).as_deref() == Some("drifting"));
+        stage
+            .board
+            .store
+            .change(|settings| settings.lyrics.on = false);
+        stage.wait_for(|state| state.lyrics.is_none());
+        stage.stop();
     }
 
     #[test]

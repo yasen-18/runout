@@ -201,6 +201,8 @@ impl Show {
             drift_light: !self.energy_saver,
             look: self.look.clone(),
             show_text: self.show_text,
+            // Added by the director.
+            ..State::default()
         }
     }
 
@@ -366,6 +368,8 @@ pub fn looks_same(a: &State, b: &State) -> bool {
         && (a.spinning, a.animate, a.drift_light) == (b.spinning, b.animate, b.drift_light)
         && (&a.title, &a.artist) == (&b.title, &b.artist)
         && a.show_text == b.show_text
+        && a.lyrics == b.lyrics
+        && a.lyrics_style == b.lyrics_style
         && a.look == b.look
 }
 

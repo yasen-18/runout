@@ -8,7 +8,9 @@ use runout_desktop::metrics::Usage;
 use runout_desktop::scene::Scene;
 use runout_scene::image::{decode, save_png};
 use runout_scene::offscreen::Offscreen;
-use runout_scene::{Error, Framing, Handle, Look, Picture, RoomScene, SceneKind, State};
+use runout_scene::{
+    Error, Framing, Handle, Ink, Look, LyricsStyle, Picture, RoomScene, SceneKind, State, Verse,
+};
 
 const USAGE: &str = "scene-shot [--assets assets] [--out target/proto/scene.png]
   --size 1920x1200   screen size
@@ -25,6 +27,8 @@ const USAGE: &str = "scene-shot [--assets assets] [--out target/proto/scene.png]
   --paused           record at rest
   --still            animation off
   --title, --artist  text
+  --lyrics           also show invented lyrics, which go on with --change
+  --lyrics-size 1, --lyrics-opacity 1, --lyrics-shift 0x0, --lyrics-ink light|dark, --one-line
   --measure          also print GPU and processor time per frame, at 60 frames a second";
 
 struct Options {
@@ -41,6 +45,8 @@ struct Options {
     animate: bool,
     title: String,
     artist: String,
+    lyrics: bool,
+    lyrics_style: LyricsStyle,
     measure: bool,
 }
 
@@ -59,6 +65,8 @@ fn options() -> Result<Options, Error> {
         animate: true,
         title: "Paper Lanterns".into(),
         artist: "The Quiet Hours".into(),
+        lyrics: false,
+        lyrics_style: LyricsStyle::default(),
         measure: false,
     };
     let mut arguments = std::env::args().skip(1);
@@ -106,6 +114,22 @@ fn options() -> Result<Options, Error> {
             "--still" => options.animate = false,
             "--title" => options.title = value()?,
             "--artist" => options.artist = value()?,
+            "--lyrics" => options.lyrics = true,
+            "--lyrics-size" => options.lyrics_style.size = value()?.parse()?,
+            "--lyrics-opacity" => options.lyrics_style.opacity = value()?.parse()?,
+            "--lyrics-shift" => {
+                let shift = value()?;
+                let (right, down) = shift.split_once('x').ok_or("--lyrics-shift needs XxY")?;
+                options.lyrics_style.shift = (right.parse()?, down.parse()?);
+            }
+            "--lyrics-ink" => {
+                options.lyrics_style.ink = match value()?.as_str() {
+                    "light" => Ink::Light,
+                    "dark" => Ink::Dark,
+                    other => return Err(format!("no ink {other}").into()),
+                }
+            }
+            "--one-line" => options.lyrics_style.neighbours = false,
             "--measure" => options.measure = true,
             _ => return Err(format!("unknown option {name}\n{USAGE}").into()),
         }
@@ -156,6 +180,21 @@ fn cover(kind: usize) -> Arc<Picture> {
     Arc::new(Picture::new(width as u32, height as u32, pixels).expect("size matches"))
 }
 
+/// Invented, like the covers.
+fn verse(first: usize) -> Arc<Verse> {
+    let lines = [
+        "The kettle hums a tune it never learned",
+        "Paper lanterns drifting down the stairs",
+        "And every window keeps a little light for you",
+        "We leave the needle running until dawn",
+    ];
+    Arc::new(Verse {
+        before: lines[first].into(),
+        line: lines[first + 1].into(),
+        after: lines[first + 2].into(),
+    })
+}
+
 fn median(values: &mut [f64]) -> String {
     values.sort_by(f64::total_cmp);
     match values.len() {
@@ -181,6 +220,8 @@ fn main() -> Result<(), Error> {
         drift_light: true,
         look: options.look.clone(),
         show_text: options.show_text,
+        lyrics: options.lyrics.then(|| verse(0)),
+        lyrics_style: options.lyrics_style,
     });
 
     let screen = Offscreen::new(options.size)?;
@@ -225,6 +266,7 @@ fn main() -> Result<(), Error> {
                 }
                 state.title = "Late Train Home".into();
                 state.artist = "Marrow & Pine".into();
+                state.lyrics = options.lyrics.then(|| verse(1));
             });
         }
         if options.measure {

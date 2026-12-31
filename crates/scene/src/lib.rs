@@ -21,8 +21,9 @@ pub mod state;
 #[cfg(test)]
 mod synthetic;
 pub mod text;
+mod verse;
 
 pub use scene::RoomScene;
-pub use state::{Framing, Handle, Look, Picture, SceneKind, State};
+pub use state::{Framing, Handle, Ink, Look, LyricsStyle, Picture, SceneKind, State, Verse};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
