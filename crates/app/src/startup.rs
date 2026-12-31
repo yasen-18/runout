@@ -134,30 +134,37 @@ mod tests {
     use super::*;
     use windows::Win32::System::Registry::{REG_BINARY, RegDeleteTreeW};
 
-    const KEY: &str = "Software\\RunoutTest";
+    /// A key of one test alone, because tests run side by side. Removed at the end, also when the test fails.
+    struct Key(String);
 
-    /// Removes the test's key at the end, also when the test fails.
-    struct Cleanup;
+    impl Key {
+        fn new(test: &str) -> Self {
+            Self(format!(
+                "Software\\RunoutTest-{}-{test}",
+                std::process::id()
+            ))
+        }
 
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            // SAFETY: a key only this test uses.
-            let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(KEY)) };
+        fn startup(&self, program: Option<&str>) -> Startup {
+            Startup {
+                run: format!("{}\\Run", self.0).into(),
+                approved: format!("{}\\Approved", self.0).into(),
+                command: program.map(|program| command(Path::new(program))),
+            }
         }
     }
 
-    fn startup(program: Option<&str>) -> Startup {
-        Startup {
-            run: format!("{KEY}\\Run").into(),
-            approved: format!("{KEY}\\Approved").into(),
-            command: program.map(|program| command(Path::new(program))),
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: a key only this test uses.
+            let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(&self.0)) };
         }
     }
 
     #[test]
     fn is_written_and_removed_under_a_key_of_the_test() {
-        let _cleanup = Cleanup;
-        let ours = startup(Some("C:\\Some Folder\\runout.exe"));
+        let key = Key::new("written");
+        let ours = key.startup(Some("C:\\Some Folder\\runout.exe"));
         assert!(ours.is_possible() && !ours.is_on());
         ours.set(false).expect("nothing to remove is fine");
         ours.set(true).expect("written");
@@ -167,7 +174,7 @@ mod tests {
             Some("\"C:\\Some Folder\\runout.exe\" --at-sign-in")
         );
         // A value for a copy elsewhere does not start this one.
-        assert!(!startup(Some("D:\\runout.exe")).is_on());
+        assert!(!key.startup(Some("D:\\runout.exe")).is_on());
 
         // Switched off in Task Manager, and on again here.
         let note = [3u8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
@@ -193,8 +200,8 @@ mod tests {
 
     #[test]
     fn only_the_installed_copy_can_start_with_windows() {
-        let _cleanup = Cleanup;
-        let elsewhere = startup(None);
+        let key = Key::new("elsewhere");
+        let elsewhere = key.startup(None);
         elsewhere.set(true).expect("nothing to do");
         assert!(!elsewhere.is_possible() && !elsewhere.is_on());
         assert!(elsewhere.read_run().is_none());
