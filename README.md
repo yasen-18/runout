@@ -94,7 +94,7 @@ If Inno Setup is installed for all users, its folder is `C:\Program Files (x86)\
 | `crates/scene` | Draws the rooms, using `wgpu` on DirectX 12 |
 | `crates/snow` | Prototype of the snow, not in the app yet |
 | `art` | Python scripts that build and render the rooms in Blender |
-| `assets` | The rendered rooms |
+| `assets` | The rendered rooms, with their [file formats](assets/FORMATS.md) |
 
 Each light in a room is rendered separately, and Runout mixes them live. That is how the light can change and fall on any cover.
 

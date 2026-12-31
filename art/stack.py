@@ -153,7 +153,7 @@ def spread(layers, known, wanted, steps):
 
 
 def sleeve_alpha(shares):
-    """Alpha of masks.png, see docs/tasks/6-stack.md: the sleeve that fills most of the pixel, and how many 40ths of it."""
+    """Alpha of masks.png, see assets/FORMATS.md: the sleeve that fills most of the pixel, and how many 40ths of it."""
     steps = np.rint(shares.max(axis=-1) * 40)
     return np.where(steps > 0, 40 * shares.argmax(axis=-1) + steps, 0).astype(np.uint8)
 

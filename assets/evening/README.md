@@ -9,7 +9,7 @@ Made by `python art/build.py` with Blender 5.3 (`--draft` for 1280x720). All mod
 | `wide/scene.json` | Size, layer names, exposure, corners of every picture area, bulb position |
 | `wide/tone.bin` | Blender's AgX curve (Medium High Contrast) as a 48 x 48 x 48 table |
 
-Exact layouts are in `docs/tasks/2-art.md`.
+Exact layouts are in `../FORMATS.md`.
 
 ## From light to screen
 

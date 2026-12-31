@@ -1,4 +1,4 @@
-//! The room's files, written by `art/build.py`. Formats: docs/tasks/2-art.md.
+//! The room's files, written by `art/build.py`. Formats: assets/FORMATS.md.
 
 use std::path::{Path, PathBuf};
 

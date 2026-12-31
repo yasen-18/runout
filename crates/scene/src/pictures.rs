@@ -1,5 +1,5 @@
 //! Reads a room's big pictures, one row after the other, and scales them to a part of the screen.
-//! Formats: docs/tasks/2-art.md and docs/tasks/6-stack.md.
+//! Formats: assets/FORMATS.md.
 
 use std::fs::File;
 use std::io::{BufReader, Read};
