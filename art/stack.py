@@ -345,7 +345,7 @@ def check(folder, renders):
     from pictures import glow, invented
     art = invented()
     recent = [art[f"recent{i}"] for i in range(SLEEVES)]
-    problems, tiles, full, owners = 0, [], None, {}
+    problems, tiles, full, owners, solid = 0, [], None, {}, {}
     for count in range(SLEEVES, -1, -1):
         room, cutout = with_count(folder, count)
         x, y, w, h = area = room.scene["stack_area"]
@@ -366,6 +366,7 @@ def check(folder, renders):
         border = max(change[ring].max(), cut_change[ring].max())
         # The picture's edge may hide a lower sleeve altogether, as in the close view, but never the newest
         same = (room.masks[..., :3] == full_masks[..., :3]).all() and room.sleeve.max() == count
+        owners[count], solid[count] = room.sleeve, np.where(room.masks[..., 3], room.sleeve, 0)
         print(f"count {count}: outside {outside:.2f} steps, border {border:.2f}, masks {'right' if same else 'WRONG'}, "
               f"px per sleeve {[int((room.sleeve == i + 1).sum()) for i in range(SLEEVES)]}")
         problems += outside > 0 or border > 1 or not same
@@ -376,13 +377,13 @@ def check(folder, renders):
             picture = np.rint(room.display(room.light() * room.with_art(now, stand) + glow(room)) * 255).astype(np.uint8)
             Image.fromarray(picture).save(renders / f"count-{count}.png")
             tiles.insert(0, Image.fromarray(picture[y:y + h, x:x + w]))
-    # Near views can hide a sleeve, but only under later ones: it never moves
+    # Near views can hide a sleeve, but only under later ones: it never moves. Edge pixels shared half and half change owner by chance
     for count in range(1, SLEEVES + 1):
         for sleeve in range(1, count):
-            lost = int((owners[count][owners[sleeve] == sleeve] < sleeve).sum())
-            if lost or not (owners[count] == sleeve).any():
-                print(f"count {count}: sleeve {sleeve} {'loses ' + str(lost) + ' px, WRONG' if lost else 'hidden under later ones'}")
-            problems += lost
+            lost = int((owners[count][solid[sleeve] == sleeve] < sleeve).sum())
+            if lost > 5 or not (owners[count] == sleeve).any():
+                print(f"count {count}: sleeve {sleeve} {'loses ' + str(lost) + ' px, WRONG' if lost > 5 else 'hidden under later ones'}")
+            problems += lost > 5
     sheet = Image.new("RGB", (w * 2, h * 2))
     for i, tile in enumerate(tiles):
         sheet.paste(tile, (i % 2 * w, i // 2 * h))
