@@ -1007,7 +1007,8 @@ fn in_every_view_the_stack_changes_only_its_area() {
     assert!(views > 0);
 }
 
-/// The user approved this picture, so nothing may change it by accident. Needs the real files, and
+/// The user approved this picture, so nothing may change it by accident. Since the stack grows, only
+/// the area of the stack and the cover on the stand differ from the approved one. Needs the real files, and
 /// the numbers hold only for the graphics driver and fonts of the development PC:
 /// `cargo test --release -p runout-scene -- --ignored evening`
 #[test]
@@ -1035,9 +1036,9 @@ fn the_approved_evening_stays_as_it_is() {
     });
     // Each kind of build gives the same picture every time, but not the same as the other.
     let approved = if cfg!(debug_assertions) {
-        5_688_641_537_481_771_739
+        15_670_100_709_561_876_998
     } else {
-        12_860_209_521_671_794_918
+        1_685_863_762_849_275_023
     };
     assert_eq!(sum, approved);
 }
