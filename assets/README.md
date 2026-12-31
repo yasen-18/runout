@@ -16,6 +16,9 @@ Every folder holds `room.bin`, `masks.png`, `scene.json` and `tone.bin`, explain
   Kept without background: wide everything on the desk but the lamp's cord, mid deck, stand and lamp, close only the deck, turntable the deck. What the
   picture's edge would cut is left out, so nothing touches the left, right or top edge.
 - `thumb.png`: 480x300 with invented covers.
+- `stack/0` to `stack/4` (not the turntable): `room.bin`, `masks.png` and `cutout.png` of the part `stack_area` in `scene.json`, with so many sleeves.
+  The main files show five. Made by `python art/stack.py --scene day --view mid`, which also takes the paper rim off the covers in the main files.
+  Run it again whenever `art/build.py` has made a view anew. Format: `docs/tasks/6-stack.md`.
 
 Good to know:
 

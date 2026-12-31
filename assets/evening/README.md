@@ -5,7 +5,7 @@ Made by `python art/build.py` with Blender 5.3 (`--draft` for 1280x720). All mod
 | File | Holds |
 |---|---|
 | `wide/room.bin` | The light, one layer per light group: left, lamp, right, strip, ceiling |
-| `wide/masks.png` | R cover, G label, B picture, A recent covers as 40 * (index + 1). Straight alpha: do not premultiply |
+| `wide/masks.png` | R cover, G label, B picture, A recent covers as 40 * index + n: the sleeve fills n / 40 of the pixel. Cover and recent covers reach over rim and sides. Straight alpha: do not premultiply |
 | `wide/scene.json` | Size, layer names, exposure, corners of every picture area, bulb position |
 | `wide/tone.bin` | Blender's AgX curve (Medium High Contrast) as a 48 x 48 x 48 table |
 
@@ -37,7 +37,7 @@ The result is ready for the display (sRGB values). Write it to a `Unorm` target 
 ## Good to know
 
 - The white paper reflects 80% of the light and has no shine, so multiplying by a cover gives a printed cover, not a glowing one.
-- Fewer than five recent covers: the remaining sleeves are in the render as blank white paper.
+- Fewer than five recent covers: `wide/stack/0` to `4` hold the part of the picture around the stack with so many sleeves, see `../README.md`.
 - A wide screen crops top and bottom, a 16:10 screen crops the sides. Quads can reach outside 0..1: the picture's top is above the image.
 
 ## Checked on the final files
