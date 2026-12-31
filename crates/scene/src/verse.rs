@@ -314,8 +314,8 @@ mod tests {
     fn time_to_draw() {
         let writer = Writer::new().expect("writer");
         let verse = verse("a line before", "the line being sung now", "a line after");
-        for (width, font) in [(880.0, 37.0), (1700.0, 93.0)] {
-            let paper = Paper::new(width, font, true, 2, true);
+        for (width, font, edge) in [(1600.0, 252.0, false), (1600.0, 252.0, true)] {
+            let paper = Paper::new(width, font, false, 3, edge);
             for _ in 0..3 {
                 let start = std::time::Instant::now();
                 draw(&writer, &verse, &paper).expect("drawn");

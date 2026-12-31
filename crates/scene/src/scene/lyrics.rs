@@ -121,7 +121,13 @@ impl Lyrics {
         let [red, green, blue] = page.edge;
         let uniforms = Uniforms {
             place: [page.middle.x, page.middle.y, half.x, half.y].map(|value| value as f32),
-            tilt: [page.lean.cos, page.lean.sin, page.lean.eye, 0.0].map(|value| value as f32),
+            tilt: [
+                page.lean.cos,
+                page.lean.sin,
+                page.lean.eye,
+                page.lean.samples(half.y),
+            ]
+            .map(|value| value as f32),
             ink: page.ink,
             edge: [red, green, blue, opacity],
             layers,

@@ -283,7 +283,8 @@ fn fragment_text(@builtin(position) position: vec4f) -> @location(0) vec4f {
 struct Lyrics {
     // Their middle on the screen and half their size, in pixels.
     place: vec4f,
-    // Cosine and sine of how far they lean back, and how far the eye is from them in pixels.
+    // Cosine and sine of how far they lean back, how far the eye is from them in pixels, and how many
+    // samples a pixel needs.
     tilt: vec4f,
     // Colour of the text and how strong the edge around it is.
     ink: vec4f,
@@ -348,12 +349,18 @@ fn fragment_lyrics(@builtin(position) position: vec4f) -> @location(0) vec4f {
         return vec4f(0.0);
     }
     // Leaning packs several rows of the paper into one pixel.
-    let taps = select(4, 1, lyrics.tilt.y == 0.0);
+    let taps = i32(lyrics.tilt.w);
     var share = vec2f(0.0);
     for (var i = 0; i < taps; i++) {
         let down = (f32(i) + 0.5) / f32(taps) - 0.5;
         let at = on_paper(position.xy + vec2f(0.0, down));
-        share += verse(0u, at, lyrics.layers.z) * lyrics.layers.x + verse(1u, at, lyrics.layers.w) * lyrics.layers.y;
+        // Mostly there is only one of the two.
+        if lyrics.layers.x > 0.0 {
+            share += verse(0u, at, lyrics.layers.z) * lyrics.layers.x;
+        }
+        if lyrics.layers.y > 0.0 {
+            share += verse(1u, at, lyrics.layers.w) * lyrics.layers.y;
+        }
     }
     share /= f32(taps);
     let edge = (1.0 - share.r) * share.g * lyrics.ink.a;

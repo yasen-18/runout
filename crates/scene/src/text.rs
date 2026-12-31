@@ -16,9 +16,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
     IDWriteTextFormat, IDWriteTextLayout,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
-    GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapCacheOnLoad,
+    GUID_WICPixelFormat8bppAlpha, IWICImagingFactory, WICBitmapCacheOnLoad,
 };
 use windows::core::{PCWSTR, w};
 use windows_numerics::Vector2;
@@ -146,14 +146,14 @@ impl Writer {
         (width, height): (u32, u32),
         draw: impl FnOnce(&Canvas) -> Result<(), Error>,
     ) -> Result<Vec<u8>, Error> {
-        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        let mut pixels = vec![0u8; width as usize * height as usize];
         // SAFETY: plain COM calls on live objects that all stay on this thread; every structure
         // passed by reference outlives its call.
         unsafe {
             let bitmap = self.imaging.CreateBitmap(
                 width,
                 height,
-                &GUID_WICPixelFormat32bppPBGRA,
+                &GUID_WICPixelFormat8bppAlpha,
                 WICBitmapCacheOnLoad,
             )?;
             let target = self.drawing.CreateWicBitmapRenderTarget(
@@ -161,7 +161,7 @@ impl Writer {
                 &D2D1_RENDER_TARGET_PROPERTIES {
                     r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                     pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        format: DXGI_FORMAT_A8_UNORM,
                         alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                     },
                     dpiX: 96.0,
@@ -176,14 +176,9 @@ impl Writer {
             let drawn = draw(&canvas);
             canvas.0.EndDraw(None, None)?;
             drawn?;
-            bitmap.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
+            bitmap.CopyPixels(std::ptr::null(), width, &mut pixels)?;
         }
-        Ok(pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|pixel| pixel[3])
-            .collect())
+        Ok(pixels)
     }
 
     /// Centred text that goes on in the next row where it does not fit.

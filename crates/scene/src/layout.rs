@@ -203,6 +203,14 @@ impl Lean {
         DVec2::new(at.x, at.y * self.cos) * self.growth(at.y)
     }
 
+    /// How many samples the smallest pixels of a paper need, whose height is twice `reach`.
+    pub fn samples(&self, reach: f64) -> f64 {
+        let growth = self.growth(reach).min(self.growth(-reach));
+        // How many rows of the paper are in one pixel there.
+        let rows = 1.0 / (self.cos * growth * growth);
+        (rows - 0.05).ceil().clamp(1.0, 4.0)
+    }
+
     /// How much larger things look so far below the middle.
     fn growth(&self, down: f64) -> f64 {
         self.eye / (self.eye - down * self.sin)
