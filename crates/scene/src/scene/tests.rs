@@ -510,6 +510,41 @@ fn quick_changes_end_at_the_last_wish() {
 }
 
 #[test]
+fn the_size_follows_while_the_slider_still_moves() {
+    let look = Look {
+        background: false,
+        ..Look::default()
+    };
+    let state = State {
+        look,
+        ..State::default()
+    };
+    let mut stage = Stage::new("slider", synthetic::SIZE, state);
+    stage.draw(0.0);
+    let mut time = 0.1;
+    let mut seen = Vec::new();
+    // A step in every frame, for five seconds and as long as three rooms need to load.
+    for i in 0..2000 {
+        let size = 0.5 + (i % 100) as f32 / 100.0;
+        stage.look(|look| look.size = size);
+        stage.draw(time);
+        time += 1.0 / 60.0;
+        let shown = stage.shown().size;
+        if seen.last() != Some(&shown) {
+            seen.push(shown);
+        }
+        if seen.len() > 3 && i > 300 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(seen.len() > 3, "{seen:?}");
+    stage.look(|look| look.size = 0.8);
+    stage.settle(time);
+    assert_eq!(stage.shown().size, 0.8);
+}
+
+#[test]
 fn a_room_that_cannot_load_leaves_the_old_one() {
     let mut stage = Stage::new("broken", synthetic::SIZE, State::default());
     stage.draw(0.0);

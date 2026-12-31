@@ -25,8 +25,9 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 const MAX_BINDINGS: u32 = 10_000;
 
 /// wgpu asks for memory in blocks of this size, growing as needed. Starting small saves about
-/// 5 MB over `MemoryHints::MemoryUsage`; bigger resources get memory of their own either way.
-const MEMORY_BLOCKS: std::ops::Range<u64> = 1024 * 1024..64 * 1024 * 1024;
+/// 5 MB over `MemoryHints::MemoryUsage`; bigger resources get memory of their own either way. With
+/// a larger limit, blocks that are only partly used stay behind after a change of room.
+const MEMORY_BLOCKS: std::ops::Range<u64> = 1024 * 1024..8 * 1024 * 1024;
 
 /// Give up (and let the session rebuild the window) after this many failures in a row.
 const MAX_FAILURES: u32 = 20;

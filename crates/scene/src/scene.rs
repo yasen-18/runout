@@ -195,7 +195,9 @@ impl Stage {
         let covers = covers_on_show(motion);
         let was_busy = !matches!(self.change, Change::None);
         self.change = match std::mem::replace(&mut self.change, Change::None) {
-            Change::Loading(look, mut loading, _) if look != *wish => {
+            // While the size slider moves, each size that has begun to load is still shown. Starting
+            // again at every step would show nothing until the slider rests.
+            Change::Loading(look, mut loading, _) if !look.is_same_but_for_size(wish) => {
                 loading.stop();
                 Change::Stopping(loading)
             }
@@ -203,18 +205,18 @@ impl Stage {
                 None => Change::Loading(look, loading, room),
                 Some(news) => {
                     let clock = motion.light_clock();
-                    match receive(target, &self.kit, wish, news, room, clock) {
+                    match receive(target, &self.kit, &look, news, room, clock) {
                         Ok(Arrival::Partly(room)) => Change::Loading(look, loading, Some(room)),
                         Ok(Arrival::Complete(room)) => Change::Ready(room),
                         Err(error) => {
-                            report(wish, &error.to_string());
-                            self.failed = Some(wish.clone());
+                            report(&look, &error.to_string());
+                            self.failed = Some(look);
                             Change::None
                         }
                     }
                 }
             },
-            Change::Ready(room) if room.look != *wish => Change::None,
+            Change::Ready(room) if !room.look.is_same_but_for_size(wish) => Change::None,
             Change::Ready(mut room) => {
                 // One cover a frame, so that no frame takes long.
                 if room.bind_covers(target, &mut self.kit, motion, 1) {

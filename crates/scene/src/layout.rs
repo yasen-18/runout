@@ -151,9 +151,14 @@ fn appearance(look: &Look, screen: (u32, u32)) -> (Style, [f32; 4]) {
         strength: (0.95, 0.78),
         ..style
     };
+    // Daylight on the desk leaves less contrast than lamplight on dark wood.
+    let dark = Style {
+        strength: (1.0, 0.95),
+        ..style
+    };
     match look.scene {
         SceneKind::Evening => (style, [0.95, 0.80, 0.64, 0.0]),
-        SceneKind::Day => (stronger, [0.20, 0.12, 0.07, 0.0]),
+        SceneKind::Day => (dark, [0.10, 0.05, 0.02, 0.0]),
         SceneKind::Turntable => (stronger, [0.95, 0.80, 0.64, 0.0]),
     }
 }

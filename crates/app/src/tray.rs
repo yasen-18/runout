@@ -16,17 +16,19 @@ use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{LIM_SMALL, LoadIconMetric};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETFOCUS, NIM_SETVERSION,
-    NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS,
+    NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
     GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HICON,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_NCCREATE, WM_NCDESTROY, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    KillTimer, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, SetTimer,
+    SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP,
+    WM_CLOSE, WM_CONTEXTMENU, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_TIMER, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -38,6 +40,11 @@ const WM_ICON: u32 = WM_APP + 1;
 /// From the keyboard; `windows` lacks it. NIN_SELECT with the lowest bit set.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const ICON_ID: u32 = 1;
+
+/// A busy task bar refuses the icon without announcing itself later, so ask again, for a minute.
+const ICON_TIMER: usize = 1;
+const ICON_PAUSE_MS: u32 = 2_000;
+const ICON_TRIES: u32 = 30;
 
 /// What the second copy sends to the first.
 const OPEN: PCWSTR = w!("Runout.OpenSettings");
@@ -68,6 +75,8 @@ struct State {
     open: u32,
     settings: RefCell<Option<JoinHandle<()>>>,
     menu_is_open: Cell<bool>,
+    /// How often to ask for the icon again.
+    icon_tries: Cell<u32>,
 }
 
 impl Tray {
@@ -232,6 +241,7 @@ impl State {
             open: open_message(),
             settings: RefCell::default(),
             menu_is_open: Cell::new(false),
+            icon_tries: Cell::new(ICON_TRIES),
         }
     }
 
@@ -243,13 +253,29 @@ impl State {
         for (to, from) in icon.szTip.iter_mut().zip("Runout".encode_utf16()) {
             *to = from;
         }
-        // Right after signing in there may be no task bar yet. It announces itself later.
-        // SAFETY: the structure is filled in and outlives the calls.
+        // SAFETY: the structure is filled in and outlives the calls; the timer belongs to our window
+        // and ends with it.
         unsafe {
-            if Shell_NotifyIconW(NIM_ADD, &icon).as_bool() {
+            let _ = KillTimer(Some(window), ICON_TIMER);
+            // An earlier try may have worked although Windows reported that it took too long. Then
+            // adding fails for good, and changing the entry shows that it is there.
+            let is_there = Shell_NotifyIconW(NIM_ADD, &icon).as_bool()
+                || Shell_NotifyIconW(NIM_MODIFY, &icon).as_bool();
+            let left = self.icon_tries.get();
+            if is_there {
                 let _ = Shell_NotifyIconW(NIM_SETVERSION, &icon);
+                if left < ICON_TRIES {
+                    log::write("the task bar took the icon after all");
+                }
+                self.icon_tries.set(ICON_TRIES);
+            } else if left > 0 {
+                if left == ICON_TRIES {
+                    log::write("the task bar did not take the icon, trying again");
+                }
+                self.icon_tries.set(left - 1);
+                SetTimer(Some(window), ICON_TIMER, ICON_PAUSE_MS, None);
             } else {
-                log::write("the task bar did not take the icon");
+                log::write("the task bar never took the icon");
             }
         }
     }
@@ -369,8 +395,12 @@ impl State {
                     let _ = DestroyWindow(window);
                 }
             }
+            WM_TIMER => self.add_icon(window),
             _ if message == self.open => self.open_settings(),
-            _ if message == self.taskbar_created => self.add_icon(window),
+            _ if message == self.taskbar_created => {
+                self.icon_tries.set(ICON_TRIES);
+                self.add_icon(window);
+            }
             _ => return false,
         }
         true

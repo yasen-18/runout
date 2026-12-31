@@ -18,6 +18,10 @@ use crate::log;
 /// Dragging the size slider makes many changes; only the last one is worth writing.
 const QUIET_BEFORE_SAVING: Duration = Duration::from_millis(500);
 
+/// Another program, such as a backup, may hold the file for a moment.
+const PAUSE_BETWEEN_TRIES: Duration = Duration::from_millis(100);
+const TRIES: u32 = 10;
+
 pub const SMALLEST: f32 = 0.5;
 pub const LARGEST: f32 = 1.5;
 
@@ -269,13 +273,15 @@ pub struct Saver {
 
 /// Reads the settings. Also says whether there were none yet; then the file is made.
 pub fn open(path: PathBuf) -> io::Result<(Store, Saver, bool)> {
-    let read = fs::read(&path);
+    let read = patiently(|| fs::read(&path));
     let is_first = matches!(&read, Err(error) if error.kind() == io::ErrorKind::NotFound);
+    let mut unread = false;
     let settings = match read {
         Ok(bytes) => Settings::from_json(&String::from_utf8_lossy(&bytes)),
         Err(error) => {
             if !is_first {
                 log::write(&format!("cannot read the settings: {:?}", error.kind()));
+                unread = true;
             }
             Settings::default()
         }
@@ -288,7 +294,7 @@ pub fn open(path: PathBuf) -> io::Result<(Store, Saver, bool)> {
     let settings = store.clone();
     let thread = std::thread::Builder::new()
         .name("saver".into())
-        .spawn(move || save_changes(&path, &settings, &requests))?;
+        .spawn(move || save_changes(&path, &settings, &requests, unread))?;
     let saver = Saver {
         changed,
         thread: Some(thread),
@@ -306,7 +312,8 @@ impl Drop for Saver {
     }
 }
 
-fn save_changes(path: &Path, store: &Store, requests: &mpsc::Receiver<Request>) {
+/// `unread`: the file holds settings that could not be read, so it is put aside, not replaced.
+fn save_changes(path: &Path, store: &Store, requests: &mpsc::Receiver<Request>, mut unread: bool) {
     while let Ok(Request::Save) = requests.recv() {
         let ended = loop {
             match requests.recv_timeout(QUIET_BEFORE_SAVING) {
@@ -315,17 +322,40 @@ fn save_changes(path: &Path, store: &Store, requests: &mpsc::Receiver<Request>) 
                 Ok(Request::Finish) | Err(RecvTimeoutError::Disconnected) => break true,
             }
         };
-        let written = store
-            .get()
-            .to_json()
-            .map_err(io::Error::from)
-            .and_then(|text| write(path, &text));
+        let written = store.get().to_json().map_err(io::Error::from);
+        let written = written.and_then(|text| {
+            if unread {
+                patiently(|| put_aside(path))?;
+                unread = false;
+            }
+            patiently(|| write(path, &text))
+        });
         if let Err(error) = written {
             log::write(&format!("cannot save the settings: {:?}", error.kind()));
         }
         if ended {
             return;
         }
+    }
+}
+
+/// Tries again for about a second, unless there is no such file.
+fn patiently<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 1..TRIES {
+        match attempt() {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                std::thread::sleep(PAUSE_BETWEEN_TRIES);
+            }
+            result => return result,
+        }
+    }
+    attempt()
+}
+
+fn put_aside(path: &Path) -> io::Result<()> {
+    match fs::rename(path, path.with_extension("json.old")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
@@ -471,6 +501,46 @@ mod tests {
         assert!(!is_first);
         assert_eq!(store.get(), unusual());
         drop(_saver);
+        fs::remove_dir_all(&folder).expect("removed");
+    }
+
+    /// Opens the file so that nobody else can, as some backup programs do.
+    fn hold(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut options = fs::OpenOptions::new();
+        options.read(true).share_mode(0).open(path).expect("held")
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_not_lost() {
+        let folder = std::env::temp_dir().join(format!("runout-{}-held", std::process::id()));
+        let path = folder.join("settings.json");
+        fs::create_dir_all(&folder).expect("folder");
+        fs::write(&path, json(&unusual())).expect("written");
+        let read = |path: &Path| fs::read_to_string(path).map(|text| Settings::from_json(&text));
+
+        // Held for a moment: nothing is lost.
+        let held = hold(&path);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(PAUSE_BETWEEN_TRIES * 2);
+            drop(held);
+        });
+        let (store, saver, _) = open(path.clone()).expect("opened");
+        assert_eq!(store.get(), unusual());
+        release.join().expect("released");
+        drop(saver);
+
+        // Held for long: the old file is put aside before the first change is saved.
+        let held = hold(&path);
+        let (store, saver, is_first) = open(path.clone()).expect("opened");
+        assert!(!is_first);
+        assert_eq!(store.get(), Settings::default());
+        drop(held);
+        store.change(|settings| settings.size = 0.7);
+        drop(saver);
+        assert_eq!(read(&path).expect("saved").size, 0.7);
+        let old = path.with_extension("json.old");
+        assert_eq!(read(&old).expect("put aside"), unusual());
         fs::remove_dir_all(&folder).expect("removed");
     }
 }

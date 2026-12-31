@@ -108,6 +108,15 @@ impl Look {
         look
     }
 
+    /// Whether going from one to the other is at most a step of the size slider.
+    pub(crate) fn is_same_but_for_size(&self, other: &Self) -> bool {
+        let resized = Self {
+            size: other.size,
+            ..self.clone()
+        };
+        resized == *other
+    }
+
     /// Where the files are, inside the `assets` folder.
     pub fn folder(&self) -> PathBuf {
         let scene = match self.scene {
