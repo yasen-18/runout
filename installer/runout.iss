@@ -52,6 +52,7 @@ Type: files; Name: "{localappdata}\Runout\log.txt"
 Type: files; Name: "{localappdata}\Runout\log.old.txt"
 Type: files; Name: "{localappdata}\Runout\settings.json"
 Type: files; Name: "{localappdata}\Runout\settings.json.new"
+Type: files; Name: "{localappdata}\Runout\settings.json.old"
 Type: dirifempty; Name: "{localappdata}\Runout"
 
 [Code]
