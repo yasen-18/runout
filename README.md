@@ -48,7 +48,7 @@ They are off until you turn them on, in the settings or with a right-click on th
 - whether the lines before and after are shown too
 - the timing, up to three seconds earlier or later
 
-The lyrics come from [LRCLIB](https://lrclib.net), a free collection that needs no account. If it has no timed lyrics for a song, nothing is shown.
+The lyrics come from [LRCLIB](https://lrclib.net), a free collection that needs no account. If it has no timed lyrics for a song, nothing is shown. The same goes for instrumental versions and for songs without an artist's name.
 
 ## What it does
 
@@ -90,7 +90,7 @@ Measured on a Ryzen 5 7535HS with Radeon 660M graphics, at 1920x1200:
 | Paused | 0.01% | 212 MB |
 | Desktop covered | 0.01% | 132 MB |
 
-The paused and covered numbers are from an earlier build. Memory can rise to about 570 MB for a moment while you switch rooms.
+Lyrics bring the processor to 1.1% while playing. The paused and covered numbers are from an earlier build. Memory can rise to about 570 MB for a moment while you switch rooms.
 
 ## Build it yourself
 

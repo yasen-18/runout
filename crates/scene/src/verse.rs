@@ -16,7 +16,11 @@ const NEIGHBOUR_STRENGTH: f32 = 0.55;
 pub const NEIGHBOUR_SIZE: f32 = 0.74;
 /// Longer neighbours get smaller letters.
 const MOST_NEIGHBOUR_ROWS: u32 = 2;
-const SMALLEST_SHRINK: f32 = 0.5;
+/// Lines that are still too long with letters this small may have more rows.
+const USUAL_SHRINK: f32 = 0.5;
+const SMALLEST_SHRINK: f32 = 0.1;
+/// What every graphics card for DirectX 12 can take, in pixels.
+const LARGEST_SIDE: f64 = 8192.0;
 /// The soft edge does not grow with very large letters, which need it less.
 const WIDEST_EDGE: f64 = 44.0;
 
@@ -32,12 +36,22 @@ pub struct Paper {
     pub neighbours: bool,
     /// Lines that need more get smaller letters.
     pub rows: u32,
+    /// The most the rows may take up from top to bottom.
+    pub tallest: f32,
     /// Whether there is a soft edge around the letters.
     pub edge: bool,
 }
 
 impl Paper {
-    pub fn new(width: f64, font: f64, neighbours: bool, rows: u32, edge: bool) -> Self {
+    /// The line being sung is never taller than `tallest`, or than its rows need.
+    pub fn new(
+        width: f64,
+        font: f64,
+        neighbours: bool,
+        (rows, tallest): (u32, f64),
+        edge: bool,
+    ) -> Self {
+        let tallest = tallest.min(f64::from(rows) * row(font));
         // Some letters reach a little beyond their place even without an edge.
         let margin = (font * if edge { 0.8 } else { 0.1 })
             .min(WIDEST_EDGE)
@@ -47,14 +61,15 @@ impl Paper {
         } else {
             0.0
         };
-        let height = 2.0 * (f64::from(rows) / 2.0 * row(font) + around + margin);
+        let height = 2.0 * (tallest / 2.0 + around + margin);
         Self {
-            width: (width + 2.0 * margin).ceil().max(1.0) as u32,
-            height: height.ceil().max(1.0) as u32,
+            width: (width + 2.0 * margin).ceil().clamp(1.0, LARGEST_SIDE) as u32,
+            height: height.ceil().clamp(1.0, LARGEST_SIDE) as u32,
             font: font as f32,
             margin: margin as u32,
             neighbours,
             rows,
+            tallest: tallest as f32,
             edge,
         }
     }
@@ -90,13 +105,15 @@ pub fn draw(writer: &Writer, verse: &Verse, paper: &Paper) -> Result<Drawn, Erro
     let width = paper.width as f32 - 2.0 * paper.margin as f32;
     let small = paper.font * NEIGHBOUR_SIZE;
     let gap = Paper::gap(f64::from(paper.font)) as f32;
+    let tallest = f64::from(MOST_NEIGHBOUR_ROWS) * row(f64::from(small));
+    let around = (MOST_NEIGHBOUR_ROWS, tallest as f32);
     let line = Block::new(
         writer,
         &verse.line,
         paper.font,
         DWRITE_FONT_WEIGHT_BLACK,
         width,
-        paper.rows,
+        (paper.rows, paper.tallest),
     )?;
     let before = Block::new(
         writer,
@@ -104,7 +121,7 @@ pub fn draw(writer: &Writer, verse: &Verse, paper: &Paper) -> Result<Drawn, Erro
         small,
         DWRITE_FONT_WEIGHT_BOLD,
         width,
-        MOST_NEIGHBOUR_ROWS,
+        around,
     )?;
     let after = Block::new(
         writer,
@@ -112,7 +129,7 @@ pub fn draw(writer: &Writer, verse: &Verse, paper: &Paper) -> Result<Drawn, Erro
         small,
         DWRITE_FONT_WEIGHT_BOLD,
         width,
-        MOST_NEIGHBOUR_ROWS,
+        around,
     )?;
 
     let middle = paper.height as f32 / 2.0;
@@ -157,7 +174,7 @@ impl Block {
         font: f32,
         weight: DWRITE_FONT_WEIGHT,
         width: f32,
-        most_rows: u32,
+        (most_rows, tallest): (u32, f32),
     ) -> Result<Self, Error> {
         let text = tidy(text);
         if text.is_empty() {
@@ -180,7 +197,8 @@ impl Block {
                 layout.GetMetrics(&mut metrics)?;
                 layout.DetermineMinWidth()?
             };
-            let fits = metrics.lineCount <= most_rows && widest_word <= width;
+            let few_rows = metrics.lineCount <= most_rows || shrink <= USUAL_SHRINK;
+            let fits = few_rows && widest_word <= width && metrics.height <= tallest;
             if fits || shrink <= SMALLEST_SHRINK {
                 break metrics.height;
             }
@@ -259,7 +277,7 @@ mod tests {
 
     #[test]
     fn the_line_being_sung_is_in_the_middle() {
-        let paper = Paper::new(800.0, 36.0, true, 2, true);
+        let paper = Paper::new(800.0, 36.0, true, (2, f64::MAX), true);
         let alone = drawn(&verse("", "a quiet lantern", ""), &paper);
         let (top, bottom) = rows(&paper, &alone).expect("text");
         assert!((top + bottom).abs_diff(paper.height as usize) < 20);
@@ -270,7 +288,7 @@ mod tests {
 
     #[test]
     fn the_neighbours_can_be_left_out() {
-        let paper = Paper::new(800.0, 36.0, false, 2, true);
+        let paper = Paper::new(800.0, 36.0, false, (2, f64::MAX), true);
         let words = drawn(&verse("one", "a quiet lantern", "two"), &paper);
         let alone = drawn(&verse("", "a quiet lantern", ""), &paper);
         assert!(words.pixels == alone.pixels);
@@ -278,14 +296,14 @@ mod tests {
 
     #[test]
     fn a_step_leads_from_one_line_to_the_next() {
-        let paper = Paper::new(800.0, 36.0, true, 2, true);
+        let paper = Paper::new(800.0, 36.0, true, (2, f64::MAX), true);
         let step = drawn(&verse("one", "two", "three"), &paper).step;
         assert!((f64::from(step) - Paper::usual_reach(36.0, true)).abs() < 20.0);
     }
 
     #[test]
     fn long_lines_stay_on_the_paper() {
-        let paper = Paper::new(500.0, 40.0, true, 2, true);
+        let paper = Paper::new(500.0, 40.0, true, (2, f64::MAX), true);
         for word in ["lantern ", "lantern", "灯", "фенер "] {
             let long = word.repeat(200 / word.chars().count());
             let drawn = drawn(&verse(&long, &long, &long), &paper);
@@ -299,13 +317,34 @@ mod tests {
 
     #[test]
     fn nothing_draws_nothing() {
-        let paper = Paper::new(500.0, 40.0, true, 2, true);
+        let paper = Paper::new(500.0, 40.0, true, (2, f64::MAX), true);
         assert!(
             drawn(&verse("", " ", ""), &paper)
                 .pixels
                 .iter()
                 .all(|v| *v == 0)
         );
+    }
+
+    #[test]
+    fn no_row_is_cut_off_however_long_the_line() {
+        for (width, font, rows, tallest) in [
+            (870.0, 350.0, 3, 1900.0),
+            (800.0, 330.0, 2, 700.0),
+            (1600.0, 456.0, 4, 1100.0),
+            (300.0, 80.0, 3, 90.0),
+        ] {
+            let paper = Paper::new(width, font, false, (rows, tallest), false);
+            for count in [1, 9, 40] {
+                let long = "Hägar ".repeat(count);
+                let drawn = drawn(&verse("", &long, ""), &paper);
+                let row = paper.width as usize * 2;
+                let letters = |pixels: &[u8]| pixels.iter().step_by(2).any(|value| *value > 60);
+                let rows: Vec<bool> = drawn.pixels.chunks(row).map(letters).collect();
+                assert!(!rows[0] && !rows[rows.len() - 1], "{width} {count}");
+                assert!(rows.contains(&true), "{width} {count}");
+            }
+        }
     }
 
     /// `cargo test --release -p runout-scene time_to_draw -- --ignored --nocapture`
@@ -315,7 +354,7 @@ mod tests {
         let writer = Writer::new().expect("writer");
         let verse = verse("a line before", "the line being sung now", "a line after");
         for (width, font, edge) in [(1600.0, 252.0, false), (1600.0, 252.0, true)] {
-            let paper = Paper::new(width, font, false, 3, edge);
+            let paper = Paper::new(width, font, false, (3, f64::MAX), edge);
             for _ in 0..3 {
                 let start = std::time::Instant::now();
                 draw(&writer, &verse, &paper).expect("drawn");

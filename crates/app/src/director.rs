@@ -325,6 +325,9 @@ impl Worker {
         }
         self.show.set_show_text(new.show_text);
         self.lyrics.set(new.lyrics.on, new.lyrics.delay);
+        if !new.lyrics.on {
+            self.lyrics_loader.cancel();
+        }
         self.show
             .set_hide_cover_while_paused(new.hide_cover_while_paused);
         let choices = |s: &Settings| (s.scene, s.framing, s.background, s.size);

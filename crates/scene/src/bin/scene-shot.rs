@@ -47,6 +47,7 @@ struct Options {
     title: String,
     artist: String,
     lyrics: bool,
+    line: Option<String>,
     lyrics_style: LyricsStyle,
     measure: bool,
 }
@@ -67,6 +68,7 @@ fn options() -> Result<Options, Error> {
         title: "Paper Lanterns".into(),
         artist: "The Quiet Hours".into(),
         lyrics: false,
+        line: None,
         lyrics_style: LyricsStyle::default(),
         measure: false,
     };
@@ -116,6 +118,7 @@ fn options() -> Result<Options, Error> {
             "--title" => options.title = value()?,
             "--artist" => options.artist = value()?,
             "--lyrics" => options.lyrics = true,
+            "--line" => options.line = Some(value()?),
             "--lyrics-size" => options.lyrics_style.size = value()?.parse()?,
             "--lyrics-opacity" => options.lyrics_style.opacity = value()?.parse()?,
             "--lyrics-shift" => {
@@ -183,7 +186,7 @@ fn cover(kind: usize) -> Arc<Picture> {
 }
 
 /// Invented, like the covers.
-fn verse(first: usize) -> Arc<Verse> {
+fn verse(first: usize, line: &Option<String>) -> Arc<Verse> {
     let lines = [
         "The kettle hums a tune it never learned",
         "Paper lanterns drifting down the stairs",
@@ -192,7 +195,7 @@ fn verse(first: usize) -> Arc<Verse> {
     ];
     Arc::new(Verse {
         before: lines[first].into(),
-        line: lines[first + 1].into(),
+        line: line.clone().unwrap_or_else(|| lines[first + 1].into()),
         after: lines[first + 2].into(),
     })
 }
@@ -222,7 +225,7 @@ fn main() -> Result<(), Error> {
         drift_light: true,
         look: options.look.clone(),
         show_text: options.show_text,
-        lyrics: options.lyrics.then(|| verse(0)),
+        lyrics: options.lyrics.then(|| verse(0, &options.line)),
         lyrics_style: options.lyrics_style,
     });
 
@@ -268,7 +271,7 @@ fn main() -> Result<(), Error> {
                 }
                 state.title = "Late Train Home".into();
                 state.artist = "Marrow & Pine".into();
-                state.lyrics = options.lyrics.then(|| verse(1));
+                state.lyrics = options.lyrics.then(|| verse(1, &options.line));
             });
         }
         if options.measure {

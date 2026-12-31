@@ -346,7 +346,9 @@ impl Stage {
             .lyrics
             .get_or_insert_with(|| Lyrics::new(target, &self.kit, &page));
         let frame = (&motion.lyrics, now);
-        lyrics.write(target, &self.kit, &page, opacity, frame, state.animate)
+        // Without neighbours there is no space on the paper to slide through.
+        let slides = state.animate && style.neighbours;
+        lyrics.write(target, &self.kit, &page, opacity, frame, slides)
     }
 
     /// Lets go of covers that neither room shows any more.

@@ -188,6 +188,10 @@ impl Default for Follower {
 impl Follower {
     pub fn set(&mut self, on: bool, delay: f32) {
         self.on = on;
+        // Whoever looks it up is told to stop, so it has to be asked for again.
+        if !on && matches!(self.progress, Progress::Loading) {
+            self.progress = Progress::Due(Instant::now());
+        }
         self.delay = f64::from(delay);
     }
 
@@ -203,16 +207,14 @@ impl Follower {
         if is_same && !was_unsure {
             return;
         }
-        let has_some = matches!(self.progress, Progress::Done(Some(_)));
         self.track = Some(track.clone());
-        if is_same && has_some {
-            return;
-        }
         self.failures = 0;
-        let known = self.known.iter().find(|(known, _)| known.is_same(track));
+        let known = self.known.iter().find(|(known, _)| {
+            // Without the length another recording may have been taken for this one.
+            known.is_same(track) && (!known.duration.is_zero() || track.duration.is_zero())
+        });
         self.progress = match known {
-            // Without the length another song may have been taken for this one.
-            Some((_, song)) if !was_unsure => Progress::Done(song.clone()),
+            Some((_, song)) => Progress::Done(song.clone()),
             _ if track.title.is_empty() => Progress::Done(None),
             _ => Progress::Due(now + PAUSE_BEFORE_ASKING),
         };
@@ -509,12 +511,31 @@ mod tests {
         follower.read(Some(&playing), start);
         let later = after(start, 5.0);
         let asked = follower.next_load(later).expect("asked");
-        follower.loaded(&asked, Ok(None), later);
+        // Even with an answer, as it may be for another recording.
+        let song = Song::parse("[00:01.00] steam");
+        follower.loaded(&asked, Ok(song), later);
         playing.track = Some(track("one", 100));
         follower.read(Some(&playing), later);
         assert_eq!(
             follower.next_load(after(start, 9.0)),
             Some(track("one", 100))
         );
+    }
+
+    #[test]
+    fn switched_off_while_asking_it_asks_again_later() {
+        let start = Instant::now();
+        let mut follower = Follower::default();
+        follower.set(true, 0.0);
+        follower.read(
+            Some(&snapshot(PlayState::Playing, "one", 0.0, start)),
+            start,
+        );
+        let later = after(start, 5.0);
+        assert!(follower.next_load(later).is_some());
+        follower.set(false, 0.0);
+        assert_eq!(follower.next_load(later), None);
+        follower.set(true, 0.0);
+        assert!(follower.next_load(later).is_some());
     }
 }

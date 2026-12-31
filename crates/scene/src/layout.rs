@@ -211,6 +211,11 @@ impl Lean {
         (rows - 0.05).ceil().clamp(1.0, 4.0)
     }
 
+    /// The other way round, for how far something is below the middle.
+    fn on_paper(&self, down: f64) -> f64 {
+        down * self.eye / (self.cos * self.eye + down * self.sin)
+    }
+
     /// How much larger things look so far below the middle.
     fn growth(&self, down: f64) -> f64 {
         self.eye / (self.eye - down * self.sin)
@@ -223,8 +228,8 @@ impl Lean {
 fn wall(look: &Look) -> (DVec2, f64, f64, u32) {
     match (look.scene, look.framing) {
         (SceneKind::Turntable, _) => (DVec2::new(0.5, 0.42), 0.88, 0.22, 3),
-        (_, Framing::Wide) => (DVec2::new(0.5, 0.36), 0.86, 0.21, 3),
-        (_, Framing::Mid) => (DVec2::new(0.52, 0.31), 0.84, 0.20, 3),
+        (_, Framing::Wide) => (DVec2::new(0.5, 0.33), 0.86, 0.19, 3),
+        (_, Framing::Mid) => (DVec2::new(0.52, 0.29), 0.84, 0.185, 3),
         (_, Framing::Close) => (DVec2::new(0.55, 0.16), 0.80, 0.18, 2),
     }
 }
@@ -241,24 +246,35 @@ pub fn place_lyrics(fit: &Fit, look: &Look, style: &LyricsStyle, screen: (u32, u
 
     // On the wall the letters look painted. Nobody knows what is behind things without a background.
     let edge = !look.background;
-    let height = f64::from(Paper::new(1.0, font, style.neighbours, rows, edge).height);
+    let height = f64::from(Paper::new(1.0, font, style.neighbours, (rows, f64::MAX), edge).height);
     let lean = Lean::new(f64::from(style.tilt), height / 2.0, screen);
-    // The larger of the two sides decides how much space there is.
+    // Where they usually are, a line must fit between the top and the bottom of the screen. The space
+    // above its first letters may be beyond.
+    let usual = fit
+        .place(wall(look).0)
+        .y
+        .clamp(screen.y * 0.1, screen.y * 0.9);
+    let above = lean.on_paper(-usual * 1.08);
+    let below = lean.on_paper((screen.y - usual) * 1.02);
+    let tallest = 2.0 * below.min(-above);
     let row = Paper::usual_reach(font, style.neighbours);
     let growth = lean.growth(row).max(lean.growth(-row));
+    // The row that looks largest decides how much space there is.
+    let all_rows = f64::from(rows - 1) * Paper::usual_reach(font, false) + row;
+    let widest = lean.growth(all_rows).max(lean.growth(-all_rows));
 
     // Near an edge of the screen the lines are shorter instead of running over it.
     let least = (font * 5.0).min(screen.x * 0.9);
     let across = middle.x.clamp(least / 2.0, screen.x - least / 2.0);
     let room = 2.0 * across.min(screen.x - across) * 0.96;
     let width = (fit.length(share) * size.max(1.0)).max(screen.x * 0.3);
-    let width = width.min(room) / growth;
+    let width = width.min(room) / widest;
     let width = width.max(least);
     let reach = row * lean.cos * growth + screen.y * TOP_MARGIN / 2.0;
     let lowest = screen.y * (1.0 - BOTTOM_MARGIN) - reach;
     let down = middle.y.min(lowest).max(reach);
 
-    let paper = Paper::new(width, font, style.neighbours, rows, edge);
+    let paper = Paper::new(width, font, style.neighbours, (rows, tallest), edge);
     // Upright letters are sharpest on whole pixels.
     let half = DVec2::new(f64::from(paper.width), f64::from(paper.height)) / 2.0;
     let middle = (DVec2::new(across, down) - half).round() + half;
@@ -297,6 +313,20 @@ mod tests {
     ];
 
     #[test]
+    fn the_leaning_paper_is_found_again() {
+        for degrees in [-60.0, -20.0, 0.0, 20.0, 60.0] {
+            let lean = Lean::new(degrees, 500.0, DVec2::new(1920.0, 1200.0));
+            for down in [-500.0, -100.0, 0.0, 300.0, 500.0] {
+                let screen = lean.on_screen(DVec2::new(0.0, down)).y;
+                assert!(
+                    (lean.on_paper(screen) - down).abs() < 1e-6,
+                    "{degrees} {down}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn lyrics_of_any_size_and_tilt_stay_usable() {
         for (scene, framing) in [
             (SceneKind::Evening, Framing::Wide),
@@ -331,10 +361,7 @@ mod tests {
                             let name =
                                 format!("{scene:?} {framing:?} {screen:?} {style:?}: {page:?}");
                             // What every graphics card for DirectX 12 can take.
-                            assert!(
-                                page.paper.width.max(page.paper.height) <= 8192 * 2,
-                                "{name}"
-                            );
+                            assert!(page.paper.width.max(page.paper.height) <= 8192, "{name}");
                             let half = f64::from(page.paper.height) / 2.0;
                             let (top, bottom) = (page.lean.growth(-half), page.lean.growth(half));
                             assert!(top > 0.0 && bottom > 0.0 && top.max(bottom) < 4.0, "{name}");

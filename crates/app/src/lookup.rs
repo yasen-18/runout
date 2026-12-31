@@ -40,7 +40,8 @@ impl Loader {
         });
     }
 
-    fn cancel(&self) {
+    /// Its `done` is not called any more.
+    pub fn cancel(&self) {
         self.latest.store(true, Ordering::Release);
     }
 }
@@ -58,7 +59,11 @@ fn find(
 ) -> Result<Option<Song>, Failure> {
     let title = plain_title(&track.title);
     let artist = first_artist(&track.artists);
-    if !track.duration.is_zero() && !artist.is_empty() {
+    // Too many songs have the same title to guess whose this is.
+    if title.is_empty() || artist.is_empty() || is_instrumental(&track.title) {
+        return Ok(None);
+    }
+    if !track.duration.is_zero() {
         let address = address(
             "get",
             &[
@@ -155,8 +160,21 @@ fn best(answer: &[u8], track: &Track) -> Option<Song> {
 
 /// For comparing, as everyone writes titles a little differently.
 fn letters(text: &str) -> String {
-    let letters = text.chars().filter(|c| c.is_alphanumeric());
-    letters.flat_map(char::to_lowercase).collect()
+    let lower = text.trim().to_lowercase();
+    let letters: String = lower.chars().filter(|c| c.is_alphanumeric()).collect();
+    // Some names are only symbols, and nothing would fit every other name.
+    if letters.is_empty() { lower } else { letters }
+}
+
+/// Whether the title says so behind the song's name.
+fn is_instrumental(title: &str) -> bool {
+    let added = [" (", " [", " - "]
+        .iter()
+        .filter_map(|mark| title.find(mark));
+    added.min().is_some_and(|start| {
+        let added = title[start..].to_lowercase();
+        added.contains("instrumental") || added.contains("karaoke")
+    })
 }
 
 /// Without what stores add behind the title: guests, and which edition it is.
@@ -165,6 +183,8 @@ fn plain_title(title: &str) -> &str {
         "feat", "ft.", "with ", "remaster", "version", "edit", "mono", "stereo", "bonus", "from ",
         "explicit",
     ];
+    // These are recordings of their own, with a timing of their own.
+    const OTHERS: [&str; 4] = ["live", "acoustic", "remix", "demo"];
     let mut plain = title.trim();
     loop {
         // The last part in brackets or behind a dash.
@@ -177,7 +197,9 @@ fn plain_title(title: &str) -> &str {
             return plain;
         };
         let last = plain[cut..].to_lowercase();
-        if !ADDED.iter().any(|added| last.contains(added)) {
+        let mut words = last.split(|c: char| !c.is_alphanumeric());
+        let is_other = words.any(|word| OTHERS.contains(&word));
+        if is_other || !ADDED.iter().any(|added| last.contains(added)) {
             return plain;
         }
         plain = plain[..cut].trim_end();
@@ -280,6 +302,36 @@ mod tests {
     }
 
     #[test]
+    fn songs_that_cannot_be_told_apart_are_not_looked_up() {
+        let nameless = Track {
+            artists: " ".into(),
+            ..track("Tea")
+        };
+        let titles = [
+            "Tea (Instrumental Version)",
+            "Tea - Karaoke",
+            "Tea [Instrumental]",
+            " ",
+        ];
+        for track in titles.map(track).into_iter().chain([nameless]) {
+            assert_eq!(find(&track, |address| panic!("asked {address}")), Ok(None));
+        }
+        assert!(!is_instrumental("Instrumental") && !is_instrumental("Karaoke Night (feat. Milk)"));
+    }
+
+    #[test]
+    fn names_of_symbols_fit_only_themselves() {
+        let track = Track {
+            artists: "!!!".into(),
+            duration: Duration::ZERO,
+            ..track("Tea")
+        };
+        let answer = |artist: &str| format!("[{}]", entry("Tea", artist, 200.0, Some("steam")));
+        assert_eq!(best(answer("Somebody").as_bytes(), &track), None);
+        assert_eq!(best(answer("!!!").as_bytes(), &track), song("steam"));
+    }
+
+    #[test]
     fn passing_trouble_is_reported() {
         let trouble = || Failure::Temporary("busy".into());
         assert_eq!(find(&track("Tea"), |_| Err(trouble())), Err(trouble()));
@@ -293,6 +345,8 @@ mod tests {
             ("Tea [with Milk] - 2011 Remaster", "Tea"),
             ("Tea (Part 2)", "Tea (Part 2)"),
             ("Tea - Live", "Tea - Live"),
+            ("Tea (Live Version)", "Tea (Live Version)"),
+            ("Tea (feat. Olive)", "Tea"),
             ("(Remastered)", "(Remastered)"),
             ("Чай (feat. Мляко)", "Чай"),
         ] {
