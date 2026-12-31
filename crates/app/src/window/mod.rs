@@ -43,19 +43,19 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_PUSHBUTTON,
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetClientRect, GetCursorPos, GetMessageW, GetScrollInfo, GetWindowLongPtrW, HICON, HMENU,
-    ICON_BIG, ICON_SMALL, IDC_ARROW, IDCANCEL, IDOK, IsChild, IsDialogMessageW, IsIconic,
-    LoadCursorW, MINMAXINFO, MSG, PostQuitMessage, RegisterClassW, SB_BOTTOM, SB_LINEDOWN,
-    SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE,
-    SIF_POS, SIF_RANGE, SIF_TRACKPOS, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, UISF_HIDEFOCUS, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
-    WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_GETMINMAXINFO, WM_HSCROLL, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_QUERYUISTATE, WM_SETFOCUS, WM_SETICON, WM_USER,
-    WM_VSCROLL, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT,
-    WS_EX_NOACTIVATE, WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    CREATESTRUCTW, CS_GLOBALCLASS, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GWLP_USERDATA, GetClassInfoW, GetClientRect, GetCursorPos, GetMessageW,
+    GetScrollInfo, GetWindowLongPtrW, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IDCANCEL,
+    IDOK, IsChild, IsDialogMessageW, IsIconic, LoadCursorW, MINMAXINFO, MSG, PostQuitMessage,
+    RegisterClassW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK,
+    SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UISF_HIDEFOCUS, WA_INACTIVE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DPICHANGED,
+    WM_GETMINMAXINFO, WM_HSCROLL, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NOTIFY, WM_PAINT,
+    WM_QUERYUISTATE, WM_SETFOCUS, WM_SETICON, WM_USER, WM_VSCROLL, WNDCLASSW, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_NOACTIVATE, WS_GROUP, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -66,6 +66,9 @@ use layout::{Action, Area, Control, HEIGHT, Kind, WIDTH};
 use sliders::Scale;
 
 const CLASS: PCWSTR = w!("RunoutSettings");
+/// Windows' own buttons under another name. Programs that restyle Windows look for "Button" and
+/// paint over it, whatever the window wants.
+const BUTTON: PCWSTR = w!("RunoutButton");
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(
     WS_OVERLAPPED.0
         | WS_CAPTION.0
@@ -166,6 +169,15 @@ fn register() -> Result<()> {
                 ..Default::default()
             };
             if RegisterClassW(&class) == 0 {
+                return Err(windows::core::Error::from_thread());
+            }
+            let mut button = WNDCLASSW::default();
+            GetClassInfoW(None, WC_BUTTONW, &mut button)?;
+            // Without CS_GLOBALCLASS, as nobody else needs it.
+            button.style &= !CS_GLOBALCLASS;
+            button.hInstance = module()?;
+            button.lpszClassName = BUTTON;
+            if RegisterClassW(&button) == 0 {
                 return Err(windows::core::Error::from_thread());
             }
         }
@@ -335,9 +347,9 @@ impl Window {
         let mut handles = Vec::with_capacity(self.controls.len());
         for (i, control) in self.controls.iter().enumerate() {
             let (class, own_style) = match control.kind {
-                Kind::Radio | Kind::Card => (WC_BUTTONW, BS_AUTORADIOBUTTON as u32),
-                Kind::Switch => (WC_BUTTONW, BS_AUTOCHECKBOX as u32),
-                Kind::Button => (WC_BUTTONW, BS_PUSHBUTTON as u32),
+                Kind::Radio | Kind::Card => (BUTTON, BS_AUTORADIOBUTTON as u32),
+                Kind::Switch => (BUTTON, BS_AUTOCHECKBOX as u32),
+                Kind::Button => (BUTTON, BS_PUSHBUTTON as u32),
                 Kind::Slider => (TRACKBAR_CLASSW, TBS_NOTICKS),
             };
             let mut style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(own_style);

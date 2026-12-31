@@ -5,8 +5,16 @@ use std::time::{Duration, Instant};
 
 use runout_desktop::metrics::Usage;
 use runout_scene::{Framing, Ink};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
 use windows::Win32::System::Threading::{
     GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_TogglePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     IsWindowEnabled, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
@@ -154,6 +162,62 @@ fn everything_can_be_done_from_the_keyboard() {
 
     window.press(VK_ESCAPE);
     assert!(window.handle.get().is_invalid(), "still open");
+}
+
+/// What screen readers are told: the kind, the name and whether it is on.
+fn told(handles: Vec<isize>) -> Result<Vec<(i32, String, Option<bool>)>> {
+    // SAFETY: plain COM calls on live objects, on a thread of its own that ends right after.
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let reader: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+        let tell = |handle: &isize| {
+            let part = reader.ElementFromHandle(HWND(*handle as *mut c_void))?;
+            let toggle: Result<IUIAutomationTogglePattern> =
+                part.GetCurrentPatternAs(UIA_TogglePatternId);
+            let choice: Result<IUIAutomationSelectionItemPattern> =
+                part.GetCurrentPatternAs(UIA_SelectionItemPatternId);
+            let is_on = match (toggle, choice) {
+                (Ok(toggle), _) => Some(toggle.CurrentToggleState()?.0 == 1),
+                (_, Ok(choice)) => Some(choice.CurrentIsSelected()?.as_bool()),
+                _ => None,
+            };
+            let name = part.CurrentName()?.to_string();
+            Ok((part.CurrentControlType()?.0, name, is_on))
+        };
+        handles.iter().map(tell).collect()
+    }
+}
+
+#[test]
+fn screen_readers_know_every_control() {
+    let board = board(Settings::default());
+    let window = open(&board, 96);
+    let handles = window.handles.borrow().clone();
+    let handles = handles.iter().map(|handle| handle.0 as isize).collect();
+    let reader = std::thread::spawn(move || told(handles));
+    while !reader.is_finished() {
+        window.settle();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let told = reader.join().expect("the reader's thread").expect("told");
+    let shown = window.shown.borrow();
+    for (control, (kind, name, is_on)) in window.controls.iter().zip(told) {
+        println!("{kind} {name} {is_on:?}");
+        let (wanted, has_state) = match control.kind {
+            Kind::Radio | Kind::Card => (UIA_RadioButtonControlTypeId, true),
+            Kind::Switch => (UIA_CheckBoxControlTypeId, true),
+            Kind::Button => (UIA_ButtonControlTypeId, false),
+            Kind::Slider => (UIA_SliderControlTypeId, false),
+        };
+        assert_eq!(kind, wanted.0, "{}", control.name);
+        // Windows names a slider after a label window in front of it, and there is none here, so
+        // sliders have no name yet.
+        if control.kind != Kind::Slider {
+            assert_eq!(name, control.name);
+        }
+        let state = has_state.then(|| shown.is_on(control.action));
+        assert_eq!(is_on, state, "{name}");
+    }
 }
 
 #[test]
