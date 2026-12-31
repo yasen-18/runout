@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use glam::DVec2;
 
@@ -58,6 +59,9 @@ struct Desk {
     stop: Arc<AtomicBool>,
 }
 
+const STACK_TRIES: u32 = 4;
+const PAUSE_BETWEEN_TRIES: Duration = Duration::from_millis(100);
+
 impl Desk {
     fn send(&self, piece: Piece) {
         // Fails only if nobody wants the pieces any more, and then `stop` is set too.
@@ -78,7 +82,7 @@ impl Loading {
 
     /// `area` of the screen with fewer records in the stack.
     pub fn stack(pictures: Pictures, area: Area, background: bool) -> Result<Self, Error> {
-        Self::start("stack loader", move |desk| {
+        let load = move |desk: &Desk| {
             let brightness = pictures.read_lights(&area, &desk.stop, |layer, pixels| {
                 desk.send(Piece::Light(layer, pixels));
             })?;
@@ -88,6 +92,19 @@ impl Loading {
                 desk.send(Piece::SleevesCutout(pictures.read_cutout(&area)?));
             }
             Ok(())
+        };
+        Self::start("stack loader", move |desk| {
+            // Another program may hold a file for a moment, and without these pictures blank sleeves
+            // would show. Pieces sent twice do no harm.
+            for _ in 1..STACK_TRIES {
+                match load(desk) {
+                    Err(_) if !desk.stop.load(Ordering::Relaxed) => {
+                        std::thread::sleep(PAUSE_BETWEEN_TRIES);
+                    }
+                    result => return result,
+                }
+            }
+            load(desk)
         })
     }
 

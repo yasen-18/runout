@@ -190,6 +190,13 @@ impl Stack {
         }
     }
 
+    /// Stops loading. The loader has to be kept until it has ended, because dropping it waits.
+    pub fn stop_loading(&mut self) -> Option<Loading> {
+        let (mut loading, _) = self.loading.take()?;
+        loading.stop();
+        Some(loading)
+    }
+
     fn receive(&mut self, target: &Target<'_>, loading: Loading, part: Part, news: News) {
         match news {
             News::Piece(piece) => {

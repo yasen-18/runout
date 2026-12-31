@@ -34,7 +34,9 @@ pub struct Loader {
 }
 
 impl Loader {
-    /// Gives up on the cover asked for before, then calls `done` with the result of this one.
+    /// Gives up on the cover asked for before, whose `done` is then not called any more, and calls
+    /// `done` with the result of this one. The same cover can be asked for twice in a row, and an
+    /// answer from the first time would pass for one from the second.
     pub fn load(
         &mut self,
         art: Art,
@@ -51,7 +53,9 @@ impl Loader {
         std::thread::spawn(move || {
             let result = load(&art, &cancelled).map(Arc::new);
             running.fetch_sub(1, Ordering::AcqRel);
-            done(art, result);
+            if !cancelled.load(Ordering::Acquire) {
+                done(art, result);
+            }
         });
     }
 
@@ -104,7 +108,9 @@ mod tests {
 
     fn loaded(art: Art) -> Result<Arc<Picture>, Failure> {
         let (sender, receiver) = mpsc::channel();
-        Loader::default().load(art.clone(), move |back, result| {
+        // Dropping it would cancel.
+        let mut loader = Loader::default();
+        loader.load(art.clone(), move |back, result| {
             let _ = sender.send((back, result));
         });
         let (back, result) = receiver
@@ -128,6 +134,28 @@ mod tests {
             assert_eq!(picture.size(), (1024, 1024));
             assert_eq!(picture.pixels()[..4], [10, 20, 30, 255]);
         }
+    }
+
+    #[test]
+    fn a_cover_given_up_on_does_not_answer() {
+        let name = format!("runout-{}-slow.png", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        // Large, so that it is still being unpacked when the next one is asked for.
+        let pixels = [30, 20, 10, 255].repeat(2000 * 2000);
+        runout_scene::image::save_png(&path, (2000, 2000), &pixels).expect("written");
+        let art = Art::LocalFile(path.clone());
+        let (sender, answers) = mpsc::channel();
+        let mut loader = Loader::default();
+        for time in 1..=2 {
+            let sender = sender.clone();
+            loader.load(art.clone(), move |_, result| {
+                let _ = sender.send((time, result.is_ok()));
+            });
+        }
+        drop(sender);
+        let answers: Vec<_> = answers.iter().collect();
+        std::fs::remove_file(&path).expect("removed");
+        assert_eq!(answers, [(2, true)]);
     }
 
     #[test]

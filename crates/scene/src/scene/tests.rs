@@ -545,6 +545,74 @@ fn the_size_follows_while_the_slider_still_moves() {
 }
 
 #[test]
+fn a_size_taken_back_before_it_shows_changes_nothing() {
+    let look = Look {
+        background: false,
+        ..Look::default()
+    };
+    let state = State {
+        look,
+        ..State::default()
+    };
+    let mut stage = Stage::new("slider-back", synthetic::SIZE, state);
+    stage.draw(0.0);
+    stage.look(|look| look.size = 0.8);
+    stage.draw(0.1);
+    stage.look(|look| look.size = 1.0);
+    let mut time = 0.2;
+    for _ in 0..2000 {
+        stage.draw(time);
+        time += 1.0 / 60.0;
+        assert_eq!(stage.shown().size, 1.0);
+        let stage = stage.scene.stage.as_ref().expect("prepared");
+        assert!(!matches!(
+            stage.change,
+            Change::Ready(_) | Change::Fading(..)
+        ));
+        if matches!(stage.change, Change::None) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("the change never ended");
+}
+
+/// Dropping a loader waits for its thread, and the record would stand still meanwhile.
+#[test]
+fn a_room_no_longer_wanted_does_not_wait_for_its_stack() {
+    let state = State {
+        recent: RECORDS[..2].iter().map(|colour| solid(*colour)).collect(),
+        ..State::default()
+    };
+    let mut stage = Stage::with_stack("stack-given-up", synthetic::SIZE, state);
+    let mut time = stage.rest(0.0);
+    stage.look(|look| look.background = false);
+    let mut given_up = false;
+    for _ in 0..2000 {
+        stage.draw(time);
+        time += 1.0 / 60.0;
+        let change = &stage.scene.stage.as_ref().expect("prepared").change;
+        if let Change::Ready(room) = change
+            && !room.stack.has(2)
+            && !given_up
+        {
+            stage.look(|look| look.background = true);
+            stage.draw(time);
+            let change = &stage.scene.stage.as_ref().expect("prepared").change;
+            assert!(matches!(change, Change::Stopping(_)));
+            given_up = true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        if given_up {
+            break;
+        }
+    }
+    assert!(given_up, "the stack was there at once");
+    stage.settle(time);
+    assert!(stage.shown().background);
+}
+
+#[test]
 fn a_room_that_cannot_load_leaves_the_old_one() {
     let mut stage = Stage::new("broken", synthetic::SIZE, State::default());
     stage.draw(0.0);

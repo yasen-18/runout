@@ -23,8 +23,8 @@ const LONGEST_RETRY: Duration = Duration::from_secs(300);
 #[derive(Clone)]
 struct Cover {
     art: Art,
-    album: String,
-    artists: String,
+    /// The first track it was shown for.
+    track: Track,
     picture: Arc<Picture>,
 }
 
@@ -243,11 +243,9 @@ impl Show {
     }
 
     fn cover(&self, art: Art, picture: Arc<Picture>) -> Cover {
-        let track = self.track.clone().unwrap_or_default();
         Cover {
             art,
-            album: track.album,
-            artists: track.artists,
+            track: self.track.clone().unwrap_or_default(),
             picture,
         }
     }
@@ -261,18 +259,27 @@ impl Show {
         self.on_stand
             .iter()
             .chain(&self.recent)
-            .find(|cover| cover.shows(art, &track.album, &track.artists))
+            .find(|cover| cover.shows(art, track))
             .cloned()
     }
 
     /// Moves the old cover to the stack, which holds every cover once and never the current one.
+    /// Only a cover of an earlier track goes there, not one that a better one of the same replaces.
     fn put_on_stand(&mut self, new: Option<Cover>) {
+        let is_of_track = |cover: &Cover| {
+            let track = self.track.as_ref();
+            track.is_some_and(|track| has_same_cover(&cover.track, track))
+        };
+        let had_one = self.on_stand.as_ref().is_some_and(is_of_track);
+        if had_one && new.is_none() {
+            return;
+        }
         if let Some(new) = &new {
             self.recent.retain(|cover| !cover.is_same(new));
         }
         let old = std::mem::replace(&mut self.on_stand, new);
         let Some(old) = old else { return };
-        if self.on_stand.as_ref().is_some_and(|new| new.is_same(&old)) {
+        if had_one || self.on_stand.as_ref().is_some_and(|new| new.is_same(&old)) {
             return;
         }
         self.recent.retain(|cover| !cover.is_same(&old));
@@ -283,17 +290,17 @@ impl Show {
 
 impl Cover {
     fn is_same(&self, other: &Cover) -> bool {
-        Arc::ptr_eq(&self.picture, &other.picture)
-            || self.shows(&other.art, &other.album, &other.artists)
+        Arc::ptr_eq(&self.picture, &other.picture) || self.shows(&other.art, &other.track)
     }
 
     /// The web and a media session deliver one cover as different files, so between those the
     /// album has to do. Within one of them the file decides, as an album can have several covers.
-    fn shows(&self, art: &Art, album: &str, artists: &str) -> bool {
+    fn shows(&self, art: &Art, track: &Track) -> bool {
         if is_same_kind(&self.art, art) {
             self.art == *art
         } else {
-            !album.is_empty() && self.album == album && self.artists == artists
+            let own = &self.track;
+            !track.album.is_empty() && own.album == track.album && own.artists == track.artists
         }
     }
 }
@@ -597,6 +604,36 @@ mod tests {
         stage.read(&[cli("B", web("b")), session("B", embedded("b"))]);
         let b = stage.load(&embedded("b"));
         assert!(stage.shows(Some(&b), &[&a]));
+    }
+
+    #[test]
+    fn a_song_never_puts_its_own_cover_into_the_stack() {
+        // A better picture of the first song after the start.
+        let mut stage = Stage::new();
+        stage.read(&[session("A", embedded("small"))]);
+        stage.load(&embedded("small"));
+        stage.read(&[session("A", embedded("large"))]);
+        let a = stage.load(&embedded("large"));
+        assert!(stage.shows(Some(&a), &[]));
+        // One that cannot be loaded changes nothing.
+        stage.read(&[session("A", embedded("bad"))]);
+        stage.fail(Failure::Permanent("cannot read the picture".into()));
+        assert!(stage.shows(Some(&a), &[]));
+
+        // The media session stands in for the command, and lists the artists differently.
+        let b = stage.play("B", web("b"));
+        assert!(stage.shows(Some(&b), &[&a]));
+        let mut other_artists = session("B", embedded("b"));
+        if let Some(track) = &mut other_artists.snapshot.track {
+            track.artists = "The Invented & Friends".into();
+        }
+        stage.read(&[other_artists]);
+        let b = stage.load(&embedded("b"));
+        assert!(stage.shows(Some(&b), &[&a]));
+
+        // The next song puts it there as always.
+        let c = stage.play("C", web("c"));
+        assert!(stage.shows(Some(&c), &[&b, &a]));
     }
 
     #[test]

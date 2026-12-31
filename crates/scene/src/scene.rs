@@ -121,6 +121,13 @@ enum Change {
     Fading(Box<LiveRoom>, Instant),
 }
 
+impl Change {
+    /// Lets go of a room without waiting for its stack, which may still be loading.
+    fn after(mut room: Box<LiveRoom>) -> Self {
+        room.stack.stop_loading().map_or(Self::None, Self::Stopping)
+    }
+}
+
 /// Everything that belongs to one device.
 struct Stage {
     kit: Kit,
@@ -194,10 +201,12 @@ impl Stage {
         }
         let covers = covers_on_show(motion);
         let was_busy = !matches!(self.change, Change::None);
+        // While the size slider moves, each size that has begun to load is still shown. Starting
+        // again at every step would show nothing until the slider rests.
+        let back_already = self.shown.look == *wish;
+        let is_still_wanted = |look: &Look| look.is_same_but_for_size(wish) && !back_already;
         self.change = match std::mem::replace(&mut self.change, Change::None) {
-            // While the size slider moves, each size that has begun to load is still shown. Starting
-            // again at every step would show nothing until the slider rests.
-            Change::Loading(look, mut loading, _) if !look.is_same_but_for_size(wish) => {
+            Change::Loading(look, mut loading, _) if !is_still_wanted(&look) => {
                 loading.stop();
                 Change::Stopping(loading)
             }
@@ -216,7 +225,7 @@ impl Stage {
                     }
                 }
             },
-            Change::Ready(room) if !room.look.is_same_but_for_size(wish) => Change::None,
+            Change::Ready(room) if !is_still_wanted(&room.look) => Change::after(room),
             Change::Ready(mut room) => {
                 // One cover a frame, so that no frame takes long.
                 if room.bind_covers(target, &mut self.kit, motion, 1) {
@@ -227,8 +236,7 @@ impl Stage {
             }
             Change::Stopping(loading) if !loading.has_ended() => Change::Stopping(loading),
             Change::Fading(room, start) if now.saturating_duration_since(start) >= ROOM_FADE => {
-                self.shown = room;
-                Change::None
+                Change::after(std::mem::replace(&mut self.shown, room))
             }
             Change::Fading(room, start) => Change::Fading(room, start),
             Change::None | Change::Stopping(_) => Change::None,

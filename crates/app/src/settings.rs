@@ -21,6 +21,8 @@ const QUIET_BEFORE_SAVING: Duration = Duration::from_millis(500);
 /// Another program, such as a backup, may hold the file for a moment.
 const PAUSE_BETWEEN_TRIES: Duration = Duration::from_millis(100);
 const TRIES: u32 = 10;
+/// Until the next attempt to save if all of these failed.
+const PAUSE_AFTER_FAILURE: Duration = Duration::from_secs(10);
 
 pub const SMALLEST: f32 = 0.5;
 pub const LARGEST: f32 = 1.5;
@@ -314,13 +316,25 @@ impl Drop for Saver {
 
 /// `unread`: the file holds settings that could not be read, so it is put aside, not replaced.
 fn save_changes(path: &Path, store: &Store, requests: &mpsc::Receiver<Request>, mut unread: bool) {
-    while let Ok(Request::Save) = requests.recv() {
-        let ended = loop {
-            match requests.recv_timeout(QUIET_BEFORE_SAVING) {
-                Ok(Request::Save) => {}
-                Err(RecvTimeoutError::Timeout) => break false,
-                Ok(Request::Finish) | Err(RecvTimeoutError::Disconnected) => break true,
-            }
+    // Whether the last attempt failed.
+    let mut unsaved = false;
+    loop {
+        let request = if unsaved {
+            requests.recv_timeout(PAUSE_AFTER_FAILURE)
+        } else {
+            requests.recv().map_err(RecvTimeoutError::from)
+        };
+        let ended = match request {
+            Ok(Request::Save) => loop {
+                match requests.recv_timeout(QUIET_BEFORE_SAVING) {
+                    Ok(Request::Save) => {}
+                    Err(RecvTimeoutError::Timeout) => break false,
+                    Ok(Request::Finish) | Err(RecvTimeoutError::Disconnected) => break true,
+                }
+            },
+            Err(RecvTimeoutError::Timeout) => false,
+            Ok(Request::Finish) | Err(RecvTimeoutError::Disconnected) if unsaved => true,
+            Ok(Request::Finish) | Err(RecvTimeoutError::Disconnected) => return,
         };
         let written = store.get().to_json().map_err(io::Error::from);
         let written = written.and_then(|text| {
@@ -330,9 +344,12 @@ fn save_changes(path: &Path, store: &Store, requests: &mpsc::Receiver<Request>, 
             }
             patiently(|| write(path, &text))
         });
-        if let Err(error) = written {
+        if let Err(error) = &written
+            && !unsaved
+        {
             log::write(&format!("cannot save the settings: {:?}", error.kind()));
         }
+        unsaved = written.is_err();
         if ended {
             return;
         }
@@ -541,6 +558,16 @@ mod tests {
         assert_eq!(read(&path).expect("saved").size, 0.7);
         let old = path.with_extension("json.old");
         assert_eq!(read(&old).expect("put aside"), unusual());
+
+        // Held while a change is saved: that is made up for at the end.
+        let (store, saver, _) = open(path.clone()).expect("opened");
+        let held = hold(&path);
+        store.change(|settings| settings.size = 0.9);
+        std::thread::sleep(QUIET_BEFORE_SAVING + PAUSE_BETWEEN_TRIES * (TRIES + 5));
+        drop(held);
+        assert_eq!(read(&path).expect("the old ones").size, 0.7);
+        drop(saver);
+        assert_eq!(read(&path).expect("saved").size, 0.9);
         fs::remove_dir_all(&folder).expect("removed");
     }
 }
