@@ -894,13 +894,90 @@ fn copy_folders(from: &Path, to: &Path) {
     }
 }
 
+fn real_assets() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets")
+}
+
+/// Needs the real files: `cargo test --release -p runout-scene -- --ignored stack`
+#[test]
+#[ignore = "takes long"]
+fn in_every_view_the_stack_changes_only_its_area() {
+    let size = (1920, 1200);
+    let screen = Offscreen::new(size).expect("GPU");
+    let records = RECORDS.map(solid);
+    let mut views = 0;
+    for scene in [SceneKind::Evening, SceneKind::Day] {
+        for framing in [Framing::Wide, Framing::Mid, Framing::Close] {
+            let look = Look {
+                scene,
+                framing,
+                ..Look::default()
+            };
+            let room = Room::open(&real_assets().join(look.folder())).expect("room");
+            let name = look.folder().display().to_string();
+            if room.stack_area.is_none() {
+                println!("{name}: no pictures of the stack");
+                continue;
+            }
+            views += 1;
+            let area = room.stack_on_screen(&Fit::cover(room.size, size), size);
+            let area = area.expect("on screen");
+            let pictures = [5, 0, 1, 2, 3, 4].map(|count| {
+                let handle = Handle::default();
+                handle.set(State {
+                    recent: records[..count].to_vec(),
+                    look: look.clone(),
+                    ..State::default()
+                });
+                let mut scene = RoomScene::new(real_assets(), handle);
+                scene.prepare(&screen.target()).expect("prepare");
+                let gpu = scene.stage.as_ref().expect("prepared");
+                let wanted = if count < 5 { vec![count] } else { vec![] };
+                assert_eq!(gpu.shown.stack.in_memory(), wanted, "{name}");
+                scene
+                    .draw(&screen.target(), &screen.view(), Instant::now())
+                    .expect("draw");
+                screen.read().expect("read back")
+            });
+            let [full, fewer @ ..] = &pictures;
+            for (count, picture) in fewer.iter().enumerate() {
+                let (mut inside, mut border) = (0, 0);
+                let pairs = full
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(picture.as_chunks::<4>().0);
+                for (i, (full, picture)) in (0..).zip(pairs) {
+                    let (x, y) = (i % size.0, i / size.0);
+                    // How far inside the area, 0 on its outermost pixels.
+                    let across = i64::from(x) - i64::from(area.x);
+                    let down = i64::from(y) - i64::from(area.y);
+                    let across = across.min(i64::from(area.width) - 1 - across);
+                    let down = down.min(i64::from(area.height) - 1 - down);
+                    let step = (0..4).map(|c| full[c].abs_diff(picture[c])).max();
+                    let step = step.expect("four channels");
+                    let on_screen_edge = x == 0 || y == 0 || x == size.0 - 1 || y == size.1 - 1;
+                    match across.min(down) {
+                        ..0 => assert_eq!(step, 0, "{name}, {count} records: {x} {y}"),
+                        0 if !on_screen_edge => border = border.max(step),
+                        _ => inside += u32::from(step > 0),
+                    }
+                }
+                println!("{name}, {count} records: border {border}, {inside} pixels changed");
+                assert!(border <= 2, "a seam: {border} display steps");
+                assert!(inside > 0);
+            }
+        }
+    }
+    assert!(views > 0);
+}
+
 /// The user approved this picture, so nothing may change it by accident. Needs the real files, and
 /// the numbers hold only for the graphics driver and fonts of the development PC:
 /// `cargo test --release -p runout-scene -- --ignored evening`
 #[test]
 #[ignore = "only for the development PC"]
 fn the_approved_evening_stays_as_it_is() {
-    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
     let handle = Handle::default();
     let covers = [[200, 90, 30, 255], [20, 160, 90, 255], [120, 130, 240, 255]];
     handle.set(State {
@@ -911,7 +988,7 @@ fn the_approved_evening_stays_as_it_is() {
         ..State::default()
     });
     let screen = Offscreen::new((1920, 1200)).expect("GPU");
-    let mut scene = RoomScene::new(assets, handle);
+    let mut scene = RoomScene::new(real_assets(), handle);
     scene.prepare(&screen.target()).expect("prepare");
     scene
         .draw(&screen.target(), &screen.view(), Instant::now())
