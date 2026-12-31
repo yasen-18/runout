@@ -294,7 +294,7 @@ impl Stage {
                 room.present_over(&self.kit, &mut pass, smooth(share));
             }
             if let Some(lyrics) = &self.lyrics {
-                lyrics.present(&self.kit, &mut pass);
+                lyrics.present(&self.kit, &mut pass, self.lyrics_room(now).0);
             }
         }
         if let Some(timer) = &mut self.kit.timer {
@@ -303,6 +303,18 @@ impl Stage {
         }
         target.queue.submit([encoder.finish()]);
         Ok(())
+    }
+
+    /// The room to show the lyrics in, and how visible they are. Another room has another place for
+    /// them, so they fade out and in again on the way there.
+    fn lyrics_room(&self, now: Instant) -> (&LiveRoom, f32) {
+        let Change::Fading(room, start) = &self.change else {
+            return (&self.shown, 1.0);
+        };
+        let time = now.saturating_duration_since(*start).as_secs_f64();
+        let share = (time / ROOM_FADE.as_secs_f64()).min(1.0);
+        let room = if share < 0.5 { &self.shown } else { room };
+        (room, smooth((2.0 * share - 1.0).abs()) as f32)
     }
 
     /// Brings the lyrics up to date. They are drawn over the finished picture, so they cost no
@@ -318,19 +330,10 @@ impl Stage {
             self.lyrics = None;
             return Ok(());
         }
-        // Another room has another place for them. They fade out and in again on the way there.
-        let (room, visible) = match &self.change {
-            Change::Fading(room, start) => {
-                let time = now.saturating_duration_since(*start).as_secs_f64();
-                let share = (time / ROOM_FADE.as_secs_f64()).min(1.0);
-                let room = if share < 0.5 { &self.shown } else { room };
-                (room, smooth((2.0 * share - 1.0).abs()))
-            }
-            _ => (&self.shown, 1.0),
-        };
+        let (room, visible) = self.lyrics_room(now);
         let style = &state.lyrics_style;
         let page = place_lyrics(&room.fit, &room.look, style, target.size);
-        let opacity = style.opacity * visible as f32;
+        let opacity = style.opacity * visible;
         if self
             .lyrics
             .as_ref()

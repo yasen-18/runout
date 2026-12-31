@@ -5,14 +5,14 @@ use runout_scene::{Framing, Ink, SceneKind};
 use crate::settings::Player;
 
 pub const WIDTH: f32 = 640.0;
-pub const HEIGHT: f32 = 1012.0;
+pub const HEIGHT: f32 = 1052.0;
 const EDGE: f32 = 24.0;
 const INNER: f32 = WIDTH - 2.0 * EDGE;
 
 const ROWS_TOP: f32 = 320.0;
 const ROW: f32 = 40.0;
 const LYRICS_TOP: f32 = ROWS_TOP + 6.0 * ROW + 16.0;
-const LAST_TOP: f32 = LYRICS_TOP + 8.0 * ROW + 16.0;
+const LAST_TOP: f32 = LYRICS_TOP + 9.0 * ROW + 16.0;
 /// Buttons are a little lower than their row, so that they do not touch.
 const BUTTON: f32 = 32.0;
 const GAP: f32 = 8.0;
@@ -74,6 +74,7 @@ pub enum Row {
     LyricsTransparency,
     LyricsAcross,
     LyricsDown,
+    LyricsTilt,
     LyricsColour,
     LyricsNeighbours,
     LyricsDelay,
@@ -106,7 +107,7 @@ impl Row {
 }
 
 /// The rows with a slider and what they are called.
-pub const SLIDERS: [(Row, Action, &str, &str); 6] = [
+pub const SLIDERS: [(Row, Action, &str, &str); 7] = [
     (Row::Size, Action::Size, "Size", "Size"),
     (
         Row::LyricsSize,
@@ -131,6 +132,12 @@ pub const SLIDERS: [(Row, Action, &str, &str); 6] = [
         Action::LyricsDown,
         "Up or down",
         "Lyrics: further up or down",
+    ),
+    (
+        Row::LyricsTilt,
+        Action::LyricsTilt,
+        "Tilt",
+        "Lyrics: lean back or forward",
     ),
     (
         Row::LyricsDelay,
@@ -165,6 +172,7 @@ pub enum Action {
     LyricsTransparency,
     LyricsAcross,
     LyricsDown,
+    LyricsTilt,
     LyricsColour(Ink),
     LyricsNeighbours,
     LyricsDelay,
@@ -285,7 +293,7 @@ pub fn controls() -> Vec<Control> {
         area: row.slider(),
         starts_group: true,
     };
-    let [size, lyrics_size, transparency, across, down, delay] = SLIDERS.map(slider);
+    let [size, lyrics_size, transparency, across, down, tilt, delay] = SLIDERS.map(slider);
     controls.push(size);
     controls.push(switch(
         Action::ShowText,
@@ -321,7 +329,7 @@ pub fn controls() -> Vec<Control> {
         });
     }
     controls.push(switch(Action::Lyrics, Row::Lyrics, "Show lyrics"));
-    controls.extend([lyrics_size, transparency, across, down]);
+    controls.extend([lyrics_size, transparency, across, down, tilt]);
     let inks = [
         (Ink::Automatic, "Automatic", "Lyrics: automatic colour"),
         (Ink::Light, "Light", "Lyrics: light"),

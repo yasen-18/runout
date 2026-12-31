@@ -161,6 +161,8 @@ pub struct LyricsStyle {
     /// How far they are from their usual place in the room, in shares of the screen, to the right
     /// and down.
     pub shift: (f32, f32),
+    /// In degrees. Positive leans the top back, away from the eye.
+    pub tilt: f32,
     pub ink: Ink,
     /// Whether to show the lines before and after the current one.
     pub neighbours: bool,
@@ -170,10 +172,11 @@ impl Default for LyricsStyle {
     fn default() -> Self {
         Self {
             size: 1.0,
-            opacity: 1.0,
+            opacity: 0.6,
             shift: (0.0, 0.0),
+            tilt: 20.0,
             ink: Ink::default(),
-            neighbours: true,
+            neighbours: false,
         }
     }
 }

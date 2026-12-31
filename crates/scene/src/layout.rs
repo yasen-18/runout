@@ -13,6 +13,8 @@ use crate::verse::Paper;
 const BOTTOM_MARGIN: f64 = 0.045;
 /// The same above the text.
 const TOP_MARGIN: f64 = 0.02;
+/// In pixels, so that the paper with lyrics stays within what a graphics card can take.
+const LARGEST_LETTERS: f64 = 700.0;
 
 /// Text on the screen, in pixels.
 #[derive(Debug, PartialEq)]
@@ -168,8 +170,9 @@ fn appearance(look: &Look, screen: (u32, u32)) -> (Style, [f32; 4]) {
 /// Lyrics on the screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Page {
-    /// Top left corner in pixels. It may be beyond the screen, where the paper is empty.
-    pub corner: (i32, i32),
+    /// Middle of the paper in pixels.
+    pub middle: DVec2,
+    pub lean: Lean,
     pub paper: Paper,
     /// Red, green, blue as shown, and how strong the soft edge around the letters is.
     pub ink: [f32; 4],
@@ -177,56 +180,97 @@ pub struct Page {
     pub edge: [f32; 3],
 }
 
-/// The middle of the lyrics and how wide they may be, in shares of the room: on the wall between
-/// the things, or on the wood behind the deck.
-fn wall(look: &Look) -> (DVec2, f64) {
+/// How paper leans back, with its middle where it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lean {
+    pub cos: f64,
+    pub sin: f64,
+    /// From the eye to the paper's middle, in pixels.
+    pub eye: f64,
+}
+
+impl Lean {
+    /// `reach` is half the paper's height.
+    fn new(degrees: f64, reach: f64, screen: DVec2) -> Self {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        // Closer than a real eye, so that the lean is easy to see, but never within the paper.
+        let eye = (screen.y * 0.55).max(reach * sin.abs() * 1.5);
+        Self { cos, sin, eye }
+    }
+
+    /// From pixels on the paper to pixels on the screen, both counted from the middle.
+    pub fn on_screen(&self, at: DVec2) -> DVec2 {
+        DVec2::new(at.x, at.y * self.cos) * self.growth(at.y)
+    }
+
+    /// How much larger things look so far below the middle.
+    fn growth(&self, down: f64) -> f64 {
+        self.eye / (self.eye - down * self.sin)
+    }
+}
+
+/// The middle of the lyrics, how wide they may be, in shares of the room, how large their letters
+/// are, in shares of the screen's height, and how many rows they may take. They are behind the things, so this leaves as much
+/// as possible of them on the free wall.
+fn wall(look: &Look) -> (DVec2, f64, f64, u32) {
     match (look.scene, look.framing) {
-        (SceneKind::Turntable, _) => (DVec2::new(0.5, 0.075), 0.8),
-        (_, Framing::Wide) => (DVec2::new(0.525, 0.375), 0.45),
-        (_, Framing::Mid) => (DVec2::new(0.575, 0.29), 0.44),
-        (_, Framing::Close) => (DVec2::new(0.47, 0.095), 0.52),
+        (SceneKind::Turntable, _) => (DVec2::new(0.5, 0.42), 0.88, 0.22, 3),
+        (_, Framing::Wide) => (DVec2::new(0.5, 0.36), 0.86, 0.21, 3),
+        (_, Framing::Mid) => (DVec2::new(0.52, 0.31), 0.84, 0.20, 3),
+        (_, Framing::Close) => (DVec2::new(0.55, 0.16), 0.80, 0.18, 2),
     }
 }
 
 pub fn place_lyrics(fit: &Fit, look: &Look, style: &LyricsStyle, screen: (u32, u32)) -> Page {
     let screen = DVec2::new(f64::from(screen.0), f64::from(screen.1));
     let size = f64::from(style.size);
-    let font = (screen.y * 0.031 * size).max(8.0);
-    let (middle, share) = wall(look);
+    let (middle, share, letters, rows) = wall(look);
+    // Otherwise larger letters would only be made smaller again to fit.
+    let rows = rows + u32::from(size > 1.3);
+    let font = (screen.y * letters * size).clamp(8.0, LARGEST_LETTERS);
     let shift = DVec2::new(f64::from(style.shift.0), f64::from(style.shift.1));
     let middle = fit.place(middle) + shift * screen;
 
+    // On the wall the letters look painted. Nobody knows what is behind things without a background.
+    let edge = !look.background;
+    let height = f64::from(Paper::new(1.0, font, style.neighbours, rows, edge).height);
+    let lean = Lean::new(f64::from(style.tilt), height / 2.0, screen);
+    // The larger of the two sides decides how much space there is.
+    let row = Paper::usual_reach(font, style.neighbours);
+    let growth = lean.growth(row).max(lean.growth(-row));
+
     // Near an edge of the screen the lines are shorter instead of running over it.
-    let least = (font * 8.0).min(screen.x * 0.9);
+    let least = (font * 5.0).min(screen.x * 0.9);
     let across = middle.x.clamp(least / 2.0, screen.x - least / 2.0);
     let room = 2.0 * across.min(screen.x - across) * 0.96;
-    let width = (fit.length(share).max(screen.x * 0.3) * size.max(1.0))
-        .min(room)
-        .max(least);
-    let reach = Paper::usual_reach(font, style.neighbours) + screen.y * TOP_MARGIN / 2.0;
+    let width = (fit.length(share) * size.max(1.0)).max(screen.x * 0.3);
+    let width = width.min(room) / growth;
+    let width = width.max(least);
+    let reach = row * lean.cos * growth + screen.y * TOP_MARGIN / 2.0;
     let lowest = screen.y * (1.0 - BOTTOM_MARGIN) - reach;
     let down = middle.y.min(lowest).max(reach);
 
-    let paper = Paper::new(width, font, style.neighbours);
+    let paper = Paper::new(width, font, style.neighbours, rows, edge);
+    // Upright letters are sharpest on whole pixels.
     let half = DVec2::new(f64::from(paper.width), f64::from(paper.height)) / 2.0;
-    let corner = (DVec2::new(across, down) - half).round();
+    let middle = (DVec2::new(across, down) - half).round() + half;
     let light = match style.ink {
         Ink::Automatic => !(look.background && look.scene == SceneKind::Day),
         Ink::Light => true,
         Ink::Dark => false,
     };
-    // Nobody knows what is behind things without a background.
-    let strength = if look.background { 0.45 } else { 0.75 };
-    let (ink, edge) = if light {
+    let strength = if edge { 0.6 } else { 0.0 };
+    let (ink, edge_colour) = if light {
         ([1.0, 0.95, 0.88, strength], [0.05, 0.02, 0.01])
     } else {
         ([0.13, 0.07, 0.03, strength], [1.0, 0.96, 0.90])
     };
     Page {
-        corner: (corner.x as i32, corner.y as i32),
+        middle,
+        lean,
         paper,
         ink,
-        edge,
+        edge: edge_colour,
     }
 }
 
@@ -243,6 +287,61 @@ mod tests {
         (3440, 1440),
         (1280, 800),
     ];
+
+    #[test]
+    fn lyrics_of_any_size_and_tilt_stay_usable() {
+        for (scene, framing) in [
+            (SceneKind::Evening, Framing::Wide),
+            (SceneKind::Day, Framing::Mid),
+            (SceneKind::Day, Framing::Close),
+            (SceneKind::Turntable, Framing::Wide),
+        ] {
+            let look = Look {
+                scene,
+                framing,
+                ..Look::default()
+            };
+            for screen in [
+                (7680, 4320),
+                (5120, 1440),
+                (1200, 1920),
+                (800, 600),
+                (64, 64),
+            ] {
+                let fit = Fit::cover((2560, 1440), screen);
+                for (i, size) in [0.2, 1.0, 2.0].into_iter().enumerate() {
+                    for tilt in [-60.0, 0.0, 40.0, 60.0] {
+                        for shift in [(-0.5, -0.5), (0.0, 0.0), (0.5, 0.5)] {
+                            let style = LyricsStyle {
+                                size,
+                                tilt,
+                                shift,
+                                neighbours: i == 2,
+                                ..LyricsStyle::default()
+                            };
+                            let page = place_lyrics(&fit, &look, &style, screen);
+                            let name =
+                                format!("{scene:?} {framing:?} {screen:?} {style:?}: {page:?}");
+                            // What every graphics card for DirectX 12 can take.
+                            assert!(
+                                page.paper.width.max(page.paper.height) <= 8192 * 2,
+                                "{name}"
+                            );
+                            let half = f64::from(page.paper.height) / 2.0;
+                            let (top, bottom) = (page.lean.growth(-half), page.lean.growth(half));
+                            assert!(top > 0.0 && bottom > 0.0 && top.max(bottom) < 4.0, "{name}");
+                            let (width, height) = (f64::from(screen.0), f64::from(screen.1));
+                            assert!((0.0..=width).contains(&page.middle.x), "{name}");
+                            assert!(
+                                page.middle.y.is_finite() && page.middle.y < height * 1.5,
+                                "{name}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// Every look whose files are there, with its folder.
     fn looks() -> Vec<(Look, std::path::PathBuf)> {

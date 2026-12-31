@@ -4,6 +4,16 @@ A record player for your Windows desktop. Runout replaces your wallpaper with a 
 
 ![The evening room: a lit lamp, a turntable, the current cover on a stand and a stack of played records](docs/images/evening.jpg)
 
+## Download
+
+**[Download Runout-Setup.exe](https://github.com/yasen-18/runout/releases/latest/download/Runout-Setup.exe)** (about 300 MB, Windows 11, 64-bit)
+
+1. Open the file. The installer is not signed, so Windows may say "Windows protected your PC". Choose **More info**, then **Run anyway**.
+2. Play some music.
+3. To change the room or anything else, click the record icon next to the clock, or search for Runout in the Start menu.
+
+It installs for you only and needs no administrator. Remove it like any other app, under Settings > Apps.
+
 ## Scenes
 
 | Daylight | Turntable |
@@ -20,7 +30,25 @@ You can also hide the background, so the record player stands in front of your o
 
 ![The record player without the room, in front of a plain wallpaper](docs/images/no-background.jpg)
 
-The covers in these pictures are made up.
+The covers and lyrics in these pictures are made up.
+
+## Lyrics
+
+Runout can show the words in big letters behind the record player, in time with the music:
+
+![The daylight room with large, see-through lyrics behind the cover, the lamp and the record player](docs/images/lyrics-day.jpg)
+
+They are off until you turn them on, in the settings or with a right-click on the tray icon. You can change:
+
+- the text size, from a fifth to twice the usual
+- how transparent it is
+- how far it leans back or forward
+- where it sits, left or right and up or down
+- the colour: light, dark, or whichever suits the room
+- whether the lines before and after are shown too
+- the timing, up to three seconds earlier or later
+
+The lyrics come from [LRCLIB](https://lrclib.net), a free collection that needs no account. If it has no timed lyrics for a song, nothing is shown.
 
 ## What it does
 
@@ -47,7 +75,10 @@ It needs no account, login or API key.
 
 ## Privacy
 
-No telemetry. Runout goes online only to fetch a cover, and only when the player gives a web address instead of the picture.
+No telemetry. Runout goes online for two things only:
+
+- To fetch a cover, when the player gives a web address instead of the picture.
+- To look up lyrics, if you turn them on. It then sends the song's title, artist, album and length to lrclib.net.
 
 ## Performance
 
@@ -61,9 +92,9 @@ Measured on a Ryzen 5 7535HS with Radeon 660M graphics, at 1920x1200:
 
 The paused and covered numbers are from an earlier build. Memory can rise to about 570 MB for a moment while you switch rooms.
 
-## Build and install
+## Build it yourself
 
-There is no ready-made download yet, so you build it yourself. You need Windows 11, an up-to-date [Rust](https://rustup.rs) (1.88 or later, run `rustup update` if unsure) with the Visual Studio C++ build tools, and about 4 GB of free space. The rooms are already rendered and included, so you don't need Blender.
+You need Windows 11, an up-to-date [Rust](https://rustup.rs) (1.88 or later, run `rustup update` if unsure) with the Visual Studio C++ build tools, and about 4 GB of free space. The rooms are already rendered and included, so you don't need Blender.
 
 ```powershell
 cargo run --release -p runout
@@ -82,17 +113,16 @@ cargo build --release -p runout
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\runout.iss
 ```
 
-If Inno Setup is installed for all users, its folder is `C:\Program Files (x86)\Inno Setup 6` instead. The installer lands in `dist\Runout-Setup.exe`. It installs for you only, needs no administrator, and takes about 300 MB. After that, search for Runout in the Start menu.
+If Inno Setup is installed for all users, its folder is `C:\Program Files (x86)\Inno Setup 6` instead. The installer lands in `dist\Runout-Setup.exe`.
 
 ## How it is made
 
 | Folder | What is in it |
 |---|---|
-| `crates/app` | The app itself: settings window, tray icon, covers |
+| `crates/app` | The app itself: settings window, tray icon, covers, lyrics |
 | `crates/desktop` | The window behind the desktop icons |
 | `crates/players` | Reads Spotifast and Windows media sessions |
 | `crates/scene` | Draws the rooms, using `wgpu` on DirectX 12 |
-| `crates/snow` | Prototype of the snow, not in the app yet |
 | `art` | Python scripts that build and render the rooms in Blender |
 | `assets` | The rendered rooms, with their [file formats](assets/FORMATS.md) |
 
@@ -106,8 +136,6 @@ cargo test --release
 
 ## Not finished yet
 
-- Snow that settles on the taskbar and window tops
-- Synced lyrics
 - Choosing which monitors to use. Runout now draws on all of them, but this has only been tested with one.
 - Pausing while the PC is locked or the screen is off
 

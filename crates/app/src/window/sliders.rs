@@ -3,7 +3,7 @@
 use std::ops::RangeInclusive;
 
 use super::layout::Action;
-use crate::settings::{DELAYS, LYRICS_SIZES, SHIFTS, SIZES, Settings, TRANSPARENCIES};
+use crate::settings::{DELAYS, LYRICS_SIZES, SHIFTS, SIZES, Settings, TILTS, TRANSPARENCIES};
 
 pub struct Scale {
     range: RangeInclusive<f32>,
@@ -21,6 +21,7 @@ impl Scale {
             Action::LyricsSize => (LYRICS_SIZES, 100.0, 5),
             Action::LyricsTransparency => (TRANSPARENCIES, 100.0, 5),
             Action::LyricsAcross | Action::LyricsDown => (SHIFTS, 100.0, 2),
+            Action::LyricsTilt => (TILTS, 1.0, 5),
             Action::LyricsDelay => (DELAYS, 10.0, 1),
             _ => return None,
         };
@@ -49,6 +50,7 @@ pub fn value(settings: &Settings, action: Action) -> f32 {
         Action::LyricsTransparency => lyrics.transparency,
         Action::LyricsAcross => lyrics.across,
         Action::LyricsDown => lyrics.down,
+        Action::LyricsTilt => lyrics.tilt,
         Action::LyricsDelay => lyrics.delay,
         _ => settings.size,
     }
@@ -64,6 +66,7 @@ pub fn set(settings: &mut Settings, action: Action, step: i32) {
         Action::LyricsTransparency => &mut lyrics.transparency,
         Action::LyricsAcross => &mut lyrics.across,
         Action::LyricsDown => &mut lyrics.down,
+        Action::LyricsTilt => &mut lyrics.tilt,
         Action::LyricsDelay => &mut lyrics.delay,
         _ => &mut settings.size,
     };
@@ -82,6 +85,11 @@ pub fn text(settings: &Settings, action: Action) -> String {
     match action {
         Action::LyricsAcross => moved("left", "right"),
         Action::LyricsDown => moved("up", "down"),
+        Action::LyricsTilt => match value.round() {
+            0.0 => "Upright".into(),
+            degrees if degrees < 0.0 => format!("{}° forward", -degrees),
+            degrees => format!("{degrees}° back"),
+        },
         Action::LyricsDelay => match (value * 10.0).round() {
             0.0 => "On time".into(),
             tenths if tenths < 0.0 => format!("{:.1} s earlier", -tenths / 10.0),
@@ -95,12 +103,13 @@ pub fn text(settings: &Settings, action: Action) -> String {
 mod tests {
     use super::*;
 
-    const ALL: [Action; 6] = [
+    const ALL: [Action; 7] = [
         Action::Size,
         Action::LyricsSize,
         Action::LyricsTransparency,
         Action::LyricsAcross,
         Action::LyricsDown,
+        Action::LyricsTilt,
         Action::LyricsDelay,
     ];
 
@@ -136,6 +145,9 @@ mod tests {
         assert_eq!(say(Action::LyricsAcross, 0.0), "Usual");
         assert_eq!(say(Action::LyricsAcross, -0.3), "30% left");
         assert_eq!(say(Action::LyricsDown, 0.07), "7% down");
+        assert_eq!(say(Action::LyricsTilt, 0.0), "Upright");
+        assert_eq!(say(Action::LyricsTilt, 40.0), "40° back");
+        assert_eq!(say(Action::LyricsTilt, -15.0), "15° forward");
         assert_eq!(say(Action::LyricsDelay, 0.0), "On time");
         assert_eq!(say(Action::LyricsDelay, -0.5), "0.5 s earlier");
         assert_eq!(say(Action::LyricsDelay, 3.0), "3.0 s later");

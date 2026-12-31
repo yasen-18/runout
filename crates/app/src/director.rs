@@ -231,6 +231,7 @@ impl Worker {
                 size: lyrics.size,
                 opacity: 1.0 - lyrics.transparency,
                 shift: (lyrics.across, lyrics.down),
+                tilt: lyrics.tilt,
                 ink: lyrics.ink,
                 neighbours: lyrics.neighbours,
             },

@@ -86,6 +86,7 @@ impl Shown {
             | Action::LyricsTransparency
             | Action::LyricsAcross
             | Action::LyricsDown
+            | Action::LyricsTilt
             | Action::LyricsDelay => false,
         }
     }
@@ -101,6 +102,7 @@ impl Shown {
             | Action::LyricsTransparency
             | Action::LyricsAcross
             | Action::LyricsDown
+            | Action::LyricsTilt
             | Action::LyricsColour(_)
             | Action::LyricsNeighbours
             | Action::LyricsDelay => self.settings.lyrics.on,

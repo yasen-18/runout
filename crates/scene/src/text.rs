@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
     GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapCacheOnLoad,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 use windows_numerics::Vector2;
 
 use crate::Error;
@@ -195,7 +195,7 @@ impl Writer {
         width: f32,
     ) -> Result<IDWriteTextLayout, Error> {
         let text_units: Vec<u16> = text.encode_utf16().collect();
-        let format = format(&self.writer, text, font, weight)?;
+        let format = format(&self.writer, w!("Segoe UI"), text, font, weight)?;
         // SAFETY: plain COM calls on live objects; the text outlives the call that copies it. The
         // height only matters for text aligned to the bottom.
         unsafe {
@@ -235,16 +235,58 @@ impl Canvas {
 
 /// Text and the soft edge around it, two bytes a pixel.
 pub fn with_edge(text: &[u8], width: u32, margin: u32) -> Vec<u8> {
+    let width = width as usize;
+    // A wide blur leaves no detail, so it is worked out for blocks of pixels.
+    let block = (margin / 12).clamp(1, 4) as usize;
+    let (coarse, coarse_width) = blocks(text, width, block);
     // Three passes of a plain average come close to a true blur.
-    let reach = (margin / 5).max(1) as usize;
-    let mut edge: Vec<f32> = text.iter().map(|value| f32::from(*value)).collect();
+    let reach = (margin as usize / 5).div_ceil(block).max(1);
+    let mut edge = coarse;
     for _ in 0..3 {
-        edge = blurred(&edge, width as usize, reach);
+        edge = blurred(&edge, coarse_width, reach);
     }
-    text.iter()
-        .zip(edge)
-        .flat_map(|(text, edge)| [*text, (edge * EDGE_STRENGTH).min(255.0) as u8])
-        .collect()
+    let rows = edge.len() / coarse_width;
+    // Which two blocks a pixel is between, and how near the second is.
+    let between = |i: usize, most: usize| {
+        let place = ((i as f32 + 0.5) / block as f32 - 0.5).clamp(0.0, (most - 1) as f32);
+        let first = place as usize;
+        (first, (first + 1).min(most - 1), place - first as f32)
+    };
+    let columns: Vec<_> = (0..width).map(|x| between(x, coarse_width)).collect();
+    let mut both = Vec::with_capacity(text.len() * 2);
+    for (y, text) in text.chunks(width).enumerate() {
+        let (above, below, down) = between(y, rows);
+        let row = |y: usize| &edge[y * coarse_width..(y + 1) * coarse_width];
+        let (above, below) = (row(above), row(below));
+        let mixed: Vec<f32> = above
+            .iter()
+            .zip(below)
+            .map(|(above, below)| (above + (below - above) * down) * EDGE_STRENGTH)
+            .collect();
+        for (text, (left, right, across)) in text.iter().zip(&columns) {
+            let edge = mixed[*left] + (mixed[*right] - mixed[*left]) * across;
+            both.extend([*text, edge.min(255.0) as u8]);
+        }
+    }
+    both
+}
+
+/// The average of every block of pixels, and how many blocks are side by side.
+fn blocks(pixels: &[u8], width: usize, block: usize) -> (Vec<f32>, usize) {
+    let coarse_width = width.div_ceil(block);
+    let share = 1.0 / (block * block) as f32;
+    let mut coarse = Vec::new();
+    for rows in pixels.chunks(width * block) {
+        let start = coarse.len();
+        coarse.resize(start + coarse_width, 0.0);
+        for row in rows.chunks(width) {
+            for (sum, part) in coarse[start..].iter_mut().zip(row.chunks(block)) {
+                let part: u32 = part.iter().map(|value| u32::from(*value)).sum();
+                *sum += part as f32 * share;
+            }
+        }
+    }
+    (coarse, coarse_width)
 }
 
 /// Averages over `2 * reach + 1` pixels in both directions. Beyond the picture is nothing.
@@ -294,7 +336,7 @@ fn line(
     width: f32,
 ) -> Result<IDWriteTextLayout, Error> {
     let text_units: Vec<u16> = text.encode_utf16().collect();
-    let format = format(writer, text, font, weight)?;
+    let format = format(writer, w!("Segoe UI Variable Text"), text, font, weight)?;
     // SAFETY: plain COM calls on live objects; strings and structures outlive the calls.
     unsafe {
         format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
@@ -312,6 +354,7 @@ fn line(
 /// Centred, in the direction `text` is read.
 fn format(
     writer: &IDWriteFactory,
+    family: PCWSTR,
     text: &str,
     font: f32,
     weight: DWRITE_FONT_WEIGHT,
@@ -321,7 +364,7 @@ fn format(
         // Scripts missing from this font come from the system's fallback fonts. Before Windows 11
         // the whole font falls back.
         let format = writer.CreateTextFormat(
-            w!("Segoe UI Variable Text"),
+            family,
             None,
             weight,
             DWRITE_FONT_STYLE_NORMAL,
@@ -447,6 +490,34 @@ mod tests {
         assert!(solid.clone().count() > 100);
         let weakest = solid.map(|pixel| pixel[1]).min();
         assert!(weakest > Some(90), "{weakest:?}");
+    }
+
+    #[test]
+    fn a_coarse_edge_looks_like_a_fine_one() {
+        // A bar in the middle of a picture whose sides are no multiple of the block.
+        let (width, height) = (301usize, 203usize);
+        let bar = |i: usize| {
+            let (x, y) = (i % width, i / width);
+            (100..200).contains(&x) && (95..105).contains(&y)
+        };
+        let text: Vec<u8> = (0..width * height)
+            .map(|i| if bar(i) { 60 } else { 0 })
+            .collect();
+        let both = with_edge(&text, width as u32, 75);
+        assert_eq!(both.len(), text.len() * 2);
+        let mut fine: Vec<f32> = text.iter().map(|value| f32::from(*value)).collect();
+        for _ in 0..3 {
+            fine = blurred(&fine, width, 15);
+        }
+        for (i, pixel) in both.as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(pixel[0], text[i]);
+            let fine = (fine[i] * EDGE_STRENGTH).min(255.0);
+            assert!(
+                (f32::from(pixel[1]) - fine).abs() < 12.0,
+                "{} and {fine} at {i}",
+                pixel[1]
+            );
+        }
     }
 
     #[test]

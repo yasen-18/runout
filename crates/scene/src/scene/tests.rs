@@ -9,7 +9,7 @@ use crate::geometry::{Area, Fit};
 use crate::offscreen::Offscreen;
 use crate::rgb9e5;
 use crate::room::Room;
-use crate::state::{Framing, Picture, SceneKind, State};
+use crate::state::{Framing, LyricsStyle, Picture, SceneKind, State, Verse};
 use crate::synthetic;
 
 const RED: [u8; 4] = [255, 0, 0, 255];
@@ -963,6 +963,93 @@ fn damaged_or_missing_pictures_of_the_stack_are_done_without() {
     let mut same = Stage::new("stack-broken-start", synthetic::SIZE, state);
     same.draw(0.0);
     assert!(stage.screen.read().expect("read") == same.screen.read().expect("read"));
+}
+
+/// Lyrics large enough to be nearly everywhere.
+fn with_lyrics(state: &mut State) {
+    state.lyrics = Some(Arc::new(Verse {
+        before: "MMMM WWWW MMMM".into(),
+        line: "WWWWW MMMMM WWWWW MMMMM".into(),
+        after: "MMMM WWWW MMMM".into(),
+    }));
+    state.lyrics_style = LyricsStyle {
+        size: 2.0,
+        neighbours: true,
+        ..LyricsStyle::default()
+    };
+}
+
+#[test]
+fn lyrics_are_behind_the_things_and_the_frame() {
+    let records = RECORDS.map(solid);
+    let mut stage = Stage::with_stack("lyrics-behind", synthetic::SIZE, State::default());
+    let mut time = stage.rest(0.0);
+    let (width, height) = synthetic::SIZE;
+    for background in [true, false] {
+        for count in [0, 2, 5] {
+            stage.look(|look| look.background = background);
+            stage.stack(&records[..count]);
+            stage.handle.update(|state| state.lyrics = None);
+            time = stage.rest(time);
+            let bare = stage.screen.read().expect("read");
+            stage.handle.update(with_lyrics);
+            time = stage.rest(time);
+            let sung = stage.screen.read().expect("read");
+            let [left, top, right, bottom] = synthetic::PICTURE;
+            let mut changed = 0;
+            let pairs = bare.as_chunks::<4>().0.iter().zip(sung.as_chunks::<4>().0);
+            for (i, (bare, sung)) in (0..).zip(pairs) {
+                let (x, y) = (i % width, i / width);
+                let (u, v) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+                let (u, v) = (u / f64::from(width), v / f64::from(height));
+                let in_frame =
+                    background && (left..right).contains(&u) && (top..bottom).contains(&v);
+                if in_frame || synthetic::cutout(x, y, count)[0] == 255 {
+                    assert_eq!(bare, sung, "{background} {count}: {x} {y}");
+                } else if bare != sung {
+                    changed += 1;
+                }
+            }
+            assert!(changed > 500, "{background} {count}: only {changed} pixels");
+        }
+    }
+    // Without them everything is as before.
+    let mut fresh = (*stage.handle.get()).clone();
+    fresh.lyrics = None;
+    stage.handle.set(fresh.clone());
+    stage.rest(time);
+    let mut other = Stage::with_stack("lyrics-gone", synthetic::SIZE, fresh);
+    other.draw(0.0);
+    assert!(stage.screen.read().expect("read") == other.screen.read().expect("read"));
+}
+
+#[test]
+fn lyrics_can_change_while_the_room_does() {
+    let mut stage = Stage::new("lyrics-room", synthetic::SIZE, State::default());
+    add_day(&stage.folder);
+    stage.handle.update(with_lyrics);
+    let time = stage.rest(0.0);
+    stage.look(|look| *look = day());
+    let time = stage.until_fading(time);
+    for (i, line) in ["one", "two", "three"].into_iter().enumerate() {
+        stage.handle.update(|state| {
+            state.lyrics = Some(Arc::new(Verse {
+                line: line.into(),
+                ..Verse::default()
+            }));
+            state.lyrics_style.size = 0.5 + i as f32 / 2.0;
+            state.lyrics_style.tilt = 30.0 * i as f32 - 30.0;
+        });
+        stage.draw(time + 0.1 * (i + 1) as f64);
+    }
+    stage.rest(time + 0.4);
+    let state = (*stage.handle.get()).clone();
+    let shown = stage.screen.read().expect("read");
+    let folder = synthetic::folder("lyrics-room-fresh");
+    add_day(&folder);
+    let mut fresh = Stage::in_folder(folder, synthetic::SIZE, state);
+    fresh.draw(0.0);
+    assert!(shown == fresh.screen.read().expect("read"));
 }
 
 #[test]

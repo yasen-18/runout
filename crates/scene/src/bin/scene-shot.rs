@@ -28,7 +28,8 @@ const USAGE: &str = "scene-shot [--assets assets] [--out target/proto/scene.png]
   --still            animation off
   --title, --artist  text
   --lyrics           also show invented lyrics, which go on with --change
-  --lyrics-size 1, --lyrics-opacity 1, --lyrics-shift 0x0, --lyrics-ink light|dark, --one-line
+  --lyrics-size 1, --lyrics-opacity 1, --lyrics-shift 0x0, --lyrics-ink light|dark,
+  --lyrics-tilt 45, --around
   --measure          also print GPU and processor time per frame, at 60 frames a second";
 
 struct Options {
@@ -129,7 +130,8 @@ fn options() -> Result<Options, Error> {
                     other => return Err(format!("no ink {other}").into()),
                 }
             }
-            "--one-line" => options.lyrics_style.neighbours = false,
+            "--lyrics-tilt" => options.lyrics_style.tilt = value()?.parse()?,
+            "--around" => options.lyrics_style.neighbours = true,
             "--measure" => options.measure = true,
             _ => return Err(format!("unknown option {name}\n{USAGE}").into()),
         }

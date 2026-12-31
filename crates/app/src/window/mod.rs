@@ -521,6 +521,7 @@ impl Window {
             | Action::LyricsTransparency
             | Action::LyricsAcross
             | Action::LyricsDown
+            | Action::LyricsTilt
             | Action::LyricsDelay => {
                 let step = send(handle, TBM_GETPOS, 0, 0) as i32;
                 store.change(|settings| sliders::set(settings, control.action, step));

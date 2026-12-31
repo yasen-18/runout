@@ -466,7 +466,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "runout"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "runout-desktop",
  "runout-players",
@@ -478,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "runout-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "pollster",
@@ -489,14 +489,14 @@ dependencies = [
 
 [[package]]
 name = "runout-players"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "runout-scene"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "glam",

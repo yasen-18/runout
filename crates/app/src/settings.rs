@@ -26,10 +26,12 @@ const TRIES: u32 = 10;
 const PAUSE_AFTER_FAILURE: Duration = Duration::from_secs(10);
 
 pub const SIZES: RangeInclusive<f32> = 0.5..=1.5;
-pub const LYRICS_SIZES: RangeInclusive<f32> = 0.5..=2.5;
+pub const LYRICS_SIZES: RangeInclusive<f32> = 0.2..=2.0;
 /// Never quite invisible, or it would look as if the lyrics were broken.
 pub const TRANSPARENCIES: RangeInclusive<f32> = 0.0..=0.9;
 pub const SHIFTS: RangeInclusive<f32> = -0.5..=0.5;
+/// In degrees.
+pub const TILTS: RangeInclusive<f32> = -60.0..=60.0;
 /// In seconds.
 pub const DELAYS: RangeInclusive<f32> = -3.0..=3.0;
 
@@ -60,6 +62,8 @@ pub struct Lyrics {
     /// How far from the usual place, in shares of the screen, to the right and down.
     pub across: f32,
     pub down: f32,
+    /// In degrees. Positive leans the top away from the eye.
+    pub tilt: f32,
     pub ink: Ink,
     /// Also show the lines before and after the one being sung.
     pub neighbours: bool,
@@ -72,11 +76,12 @@ impl Default for Lyrics {
         Self {
             on: false,
             size: 1.0,
-            transparency: 0.0,
+            transparency: 0.4,
             across: 0.0,
             down: 0.0,
+            tilt: 20.0,
             ink: Ink::default(),
-            neighbours: true,
+            neighbours: false,
             delay: 0.0,
         }
     }
@@ -225,6 +230,7 @@ impl Settings {
                 ),
                 across: number("lyrics_across", SHIFTS, usual.lyrics.across),
                 down: number("lyrics_down", SHIFTS, usual.lyrics.down),
+                tilt: number("lyrics_tilt", TILTS, usual.lyrics.tilt),
                 ink: value_of(&INKS, &word("lyrics_colour")).unwrap_or(usual.lyrics.ink),
                 neighbours: truth("lyrics_neighbours", usual.lyrics.neighbours),
                 delay: number("lyrics_delay", DELAYS, usual.lyrics.delay),
@@ -256,6 +262,7 @@ impl Settings {
             ("lyrics_transparency", number(lyrics.transparency)?),
             ("lyrics_across", number(lyrics.across)?),
             ("lyrics_down", number(lyrics.down)?),
+            ("lyrics_tilt", number(lyrics.tilt)?),
             ("lyrics_colour", text_json(word_for(&INKS, &lyrics.ink))?),
             ("lyrics_neighbours", truth(lyrics.neighbours)?),
             ("lyrics_delay", number(lyrics.delay)?),
@@ -481,8 +488,9 @@ mod tests {
                 transparency: 0.4,
                 across: -0.22,
                 down: 0.13,
+                tilt: -15.0,
                 ink: Ink::Dark,
-                neighbours: false,
+                neighbours: true,
                 delay: -1.2,
             },
             player: Player::WindowsMedia,
@@ -532,7 +540,7 @@ mod tests {
     #[test]
     fn each_bad_value_falls_back_alone() {
         let usual = Settings::default();
-        let cases: [(&str, Copy); 17] = [
+        let cases: [(&str, Copy); 18] = [
             ("scene", |to, from| to.scene = from.scene),
             ("framing", |to, from| to.framing = from.framing),
             ("background", |to, from| to.background = from.background),
@@ -555,6 +563,9 @@ mod tests {
             ("lyrics_down", |to, from| {
                 to.lyrics.down = from.lyrics.down;
             }),
+            ("lyrics_tilt", |to, from| {
+                to.lyrics.tilt = from.lyrics.tilt;
+            }),
             ("lyrics_colour", |to, from| {
                 to.lyrics.ink = from.lyrics.ink;
             }),
@@ -572,7 +583,7 @@ mod tests {
         for (name, reset) in cases {
             let mut expected = unusual();
             reset(&mut expected, &usual);
-            for bad in ["null", "\"nonsense\"", "-7", "1e300", "[{}]", "{}"] {
+            for bad in ["null", "\"nonsense\"", "-700", "1e300", "[{}]", "{}"] {
                 let text = with(&json(&unusual()), name, bad);
                 assert!(text.contains(bad), "{name} is not in the file");
                 assert_eq!(Settings::from_json(&text), expected, "{name}: {bad}");

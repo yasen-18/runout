@@ -1,13 +1,14 @@
-//! The lyrics, drawn over the finished picture. Both states of a change are kept in a texture, and
-//! the shader slides and fades between them.
+//! The lyrics, drawn over the finished picture but behind the room's things. Both states of a change
+//! are kept in a texture, and the shader slides and fades between them.
 
 use std::sync::Arc;
 use std::time::Instant;
 
+use glam::DVec2;
 use runout_desktop::scene::Target;
 
 use super::gpu::{array_view, sampler_entry, texture, view_entry, write_layer};
-use super::live::Kit;
+use super::live::{Kit, LiveRoom};
 use crate::Error;
 use crate::geometry::Area;
 use crate::layout::Page;
@@ -19,6 +20,7 @@ use crate::verse::{Paper, draw};
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
     place: [f32; 4],
+    tilt: [f32; 4],
     ink: [f32; 4],
     edge: [f32; 4],
     layers: [f32; 4],
@@ -115,11 +117,11 @@ impl Lyrics {
         layers[new] = amount;
         layers[2 + old] = -step * amount;
         layers[2 + new] = step * (1.0 - amount);
-        let (left, top) = page.corner;
-        let (width, height) = (self.paper.width, self.paper.height);
+        let half = DVec2::new(f64::from(self.paper.width), f64::from(self.paper.height)) / 2.0;
         let [red, green, blue] = page.edge;
         let uniforms = Uniforms {
-            place: [left as f32, top as f32, width as f32, height as f32],
+            place: [page.middle.x, page.middle.y, half.x, half.y].map(|value| value as f32),
+            tilt: [page.lean.cos, page.lean.sin, page.lean.eye, 0.0].map(|value| value as f32),
             ink: page.ink,
             edge: [red, green, blue, opacity],
             layers,
@@ -127,7 +129,9 @@ impl Lyrics {
         target
             .queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
-        self.area = on_screen((left, top), (width, height), target.size);
+        let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+            .map(|(x, y)| page.middle + page.lean.on_screen(half * DVec2::new(x, y)));
+        self.area = Area::around(corners, 1.0, target.size);
         Ok(())
     }
 
@@ -162,11 +166,13 @@ impl Lyrics {
         Ok(())
     }
 
-    pub fn present(&self, kit: &Kit, pass: &mut wgpu::RenderPass<'_>) {
-        if let Some(area) = &self.area {
+    /// `room` is the one they were placed in.
+    pub fn present(&self, kit: &Kit, pass: &mut wgpu::RenderPass<'_>, room: &LiveRoom) {
+        if let (Some(area), Some(things)) = (&self.area, room.things()) {
             pass.set_scissor_rect(area.x, area.y, area.width, area.height);
             pass.set_pipeline(&kit.pipelines.lyrics);
             pass.set_bind_group(0, &self.bindings, &[]);
+            pass.set_bind_group(1, things, &[]);
             pass.draw(0..3, 0..1);
         }
     }
@@ -178,23 +184,6 @@ fn follows(old: &Option<Arc<Verse>>, new: &Option<Arc<Verse>>) -> bool {
         (Some(old), Some(new)) => old.line == new.before && old.after == new.line,
         _ => false,
     }
-}
-
-fn on_screen(corner: (i32, i32), size: (u32, u32), screen: (u32, u32)) -> Option<Area> {
-    let part = |from: i32, length: u32, most: u32| {
-        let most = i64::from(most);
-        let start = i64::from(from).clamp(0, most);
-        let end = (i64::from(from) + i64::from(length)).clamp(0, most);
-        (end > start).then_some((start as u32, (end - start) as u32))
-    };
-    let (x, width) = part(corner.0, size.0, screen.0)?;
-    let (y, height) = part(corner.1, size.1, screen.1)?;
-    Some(Area {
-        x,
-        y,
-        width,
-        height,
-    })
 }
 
 #[cfg(test)]
@@ -214,26 +203,5 @@ mod tests {
         assert!(follows(&one, &two));
         assert!(!follows(&two, &one) && !follows(&None, &one) && !follows(&one, &None));
         assert!(!follows(&one, &verse("b", "x", "d")));
-    }
-
-    #[test]
-    fn only_the_part_on_the_screen_is_drawn() {
-        let screen = (100, 50);
-        let area = |x, y, width, height| Area {
-            x,
-            y,
-            width,
-            height,
-        };
-        assert_eq!(
-            on_screen((-10, 5), (30, 60), screen),
-            Some(area(0, 5, 20, 45))
-        );
-        assert_eq!(
-            on_screen((90, -5), (30, 10), screen),
-            Some(area(90, 0, 10, 5))
-        );
-        assert_eq!(on_screen((-30, 5), (30, 10), screen), None);
-        assert_eq!(on_screen((5, 50), (30, 10), screen), None);
     }
 }

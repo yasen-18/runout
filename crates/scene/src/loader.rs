@@ -27,12 +27,13 @@ const LONGEST_PHOTO_SIDE: f64 = 1024.0;
 pub enum Piece {
     Room(Arc<Room>, Fit),
     Light(u32, Vec<u32>),
-    /// As `Pictures::areas` gives them.
+    /// As `Pictures::areas` gives them, with how much is one of the things in alpha.
     Areas(Vec<u8>),
     Cutout(Vec<u8>),
     /// For the frame on the wall: its size and every smaller size after it.
     Picture((u32, u32), Vec<Vec<u8>>),
-    /// Only for the area of the stack: the sleeves, as `Pictures::sleeves` gives them.
+    /// Only for the area of the stack: the sleeves, as `Pictures::sleeves` gives them, with the same
+    /// in alpha.
     Sleeves(Vec<u8>),
     /// Only for the area of the stack.
     SleevesCutout(Vec<u8>),
@@ -87,9 +88,12 @@ impl Loading {
                 desk.send(Piece::Light(layer, pixels));
             })?;
             let masks = pictures.read_masks()?;
-            desk.send(Piece::Sleeves(pictures.sleeves(&masks, &brightness, &area)));
+            let mut sleeves = pictures.sleeves(&masks, &brightness, &area);
+            let cutout = pictures.read_cutout(&area)?;
+            add_things(&mut sleeves, &cutout);
+            desk.send(Piece::Sleeves(sleeves));
             if !background {
-                desk.send(Piece::SleevesCutout(pictures.read_cutout(&area)?));
+                desk.send(Piece::SleevesCutout(cutout));
             }
             Ok(())
         };
@@ -202,25 +206,29 @@ impl Order {
         let pictures = room.pictures(&fit);
         let whole = Area::full(screen);
         let stack = room.stack_on_screen(&fit, screen);
-        if !self.look.background {
-            let cutout = pictures.read_cutout(&whole)?;
-            if let Some(area) = &stack {
-                let start = |y: u32| (y * screen.0 + area.x) as usize * 4;
-                let row = |y| &cutout[start(y)..][..area.width as usize * 4];
-                let part = (area.y..area.y + area.height).flat_map(row).copied();
-                desk.send(Piece::SleevesCutout(part.collect()));
-            }
-            desk.send(Piece::Cutout(cutout));
-        }
         let brightness = pictures.read_lights(&whole, &desk.stop, |layer, pixels| {
             desk.send(Piece::Light(layer, pixels));
         })?;
         let masks = pictures.read_masks()?;
         let cut_out = !self.look.background;
-        let areas = pictures.areas(&masks, &brightness, &whole, cut_out);
+        let mut areas = pictures.areas(&masks, &brightness, &whole, cut_out);
+        let cutout = pictures.read_cutout(&whole)?;
+        add_things(&mut areas, &cutout);
         desk.send(Piece::Areas(areas));
         if let Some(area) = stack {
-            desk.send(Piece::Sleeves(pictures.sleeves(&masks, &brightness, &area)));
+            let start = |y: u32| (y * screen.0 + area.x) as usize * 4;
+            let row = |y| &cutout[start(y)..][..area.width as usize * 4];
+            let part = (area.y..area.y + area.height).flat_map(row).copied();
+            let part: Vec<u8> = part.collect();
+            let mut sleeves = pictures.sleeves(&masks, &brightness, &area);
+            add_things(&mut sleeves, &part);
+            desk.send(Piece::Sleeves(sleeves));
+            if cut_out {
+                desk.send(Piece::SleevesCutout(part));
+            }
+        }
+        if cut_out {
+            desk.send(Piece::Cutout(cutout));
         }
         Ok(())
     }
@@ -247,6 +255,14 @@ impl Order {
         let size = (frame * scale).round().max(DVec2::ONE);
         let size = (size.x as u32, size.y as u32);
         (size, shrink::levels(photo, size, part))
+    }
+}
+
+/// Puts how much of each pixel is one of the things, the red of `cutout`, into the unused alpha.
+fn add_things(pixels: &mut [u8], cutout: &[u8]) {
+    let pixels = pixels.as_chunks_mut::<4>().0;
+    for (pixel, [things, ..]) in pixels.iter_mut().zip(cutout.as_chunks::<4>().0) {
+        pixel[3] = *things;
     }
 }
 

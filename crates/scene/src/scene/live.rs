@@ -20,7 +20,7 @@ use crate::loader::Piece;
 use crate::motion::{Art, Changes, Drift, Fade, Motion, RECENT, Words};
 use crate::pictures::MOST_LAYERS;
 use crate::room::Room;
-use crate::state::Look;
+use crate::state::{Look, SceneKind};
 use crate::text::{Style, Writer, with_edge};
 
 /// Cover, label, picture and the recent covers.
@@ -39,6 +39,7 @@ struct Uniforms {
     stack: [f32; 4],
     stand: [f32; 4],
     ink: [f32; 4],
+    frame: [f32; 4],
 }
 
 /// What all rooms on one device share.
@@ -85,6 +86,8 @@ impl Kit {
 struct Bindings {
     from: wgpu::BindGroup,
     to: wgpu::BindGroup,
+    /// What hides the lyrics.
+    things: wgpu::BindGroup,
     /// The covers in both, and the numbers of records.
     arts: Vec<Art>,
     counts: [usize; 2],
@@ -271,6 +274,10 @@ impl LiveRoom {
                 [red, green, blue, cut_out]
             },
             ink,
+            frame: on_screen(room.picture)
+                .filter(|_| look.background)
+                .map_or([0.0; 4], |quad| frame_around(&quad)),
+            fade: [0.0, 0.0, 0.0, only_behind_the_label(&look)],
             ..Default::default()
         };
         let largest_cover = recent
@@ -374,17 +381,34 @@ impl LiveRoom {
         let (cover, places) = views.split_at(2);
         let (from, to) = places.split_at(RECENT);
         let mut groups = [None, None];
+        let mut sleeves = Vec::new();
         for ((group, places), count) in groups.iter_mut().zip([from, to]).zip(counts) {
             let Some(stack) = self.stack.views(count, &self.layers) else {
                 return false;
             };
             let arts = [std::slice::from_ref(&self.picture), cover, places].concat();
             *group = Some(self.group(target, kit, &arts, &stack));
+            let [_, masks] = stack;
+            sleeves.push(masks);
         }
         if let [Some(from), Some(to)] = groups {
+            let things = target.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("things"),
+                layout: &kit.pipelines.lyrics.get_bind_group_layout(1),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniform_buffer.as_entire_binding(),
+                    },
+                    view_entry(1, &array_view(&self.masks)),
+                    view_entry(2, &sleeves[0]),
+                    view_entry(3, &sleeves[1]),
+                ],
+            });
             self.bindings = Some(Bindings {
                 from,
                 to,
+                things,
                 arts,
                 counts,
             });
@@ -446,7 +470,8 @@ impl LiveRoom {
         let angle = motion.turn.angle();
         self.uniforms.turn[0] = angle.cos() as f32;
         self.uniforms.turn[1] = angle.sin() as f32;
-        self.uniforms.fade = [motion.cover.amount(now), 0.0, words, 0.0];
+        let [cover, stack, text, _] = &mut self.uniforms.fade;
+        (*cover, *stack, *text) = (motion.cover.amount(now), self.new_stack as f32, words);
         target
             .queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
@@ -552,6 +577,11 @@ impl LiveRoom {
         pass.draw(0..3, 0..1);
     }
 
+    /// For the lyrics: what is in front of them.
+    pub fn things(&self) -> Option<&wgpu::BindGroup> {
+        self.bindings.as_ref().map(|bindings| &bindings.things)
+    }
+
     /// Makes sure the words on show are in the texture. Returns the share of layer 1 to show.
     fn update_words(
         &mut self,
@@ -602,6 +632,28 @@ impl LiveRoom {
         self.picture = kit.covers.paper.clone();
         self.bindings = None;
     }
+}
+
+/// Seen from above, the deck leaves hardly any space around it. Lyrics behind it could not be read.
+fn only_behind_the_label(look: &Look) -> f32 {
+    if look.scene == SceneKind::Turntable {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Left, top, right and bottom of the frame that goes around the picture on the wall.
+fn frame_around(picture: &Quad) -> [f32; 4] {
+    /// How wide mount and wood are, as a share of the picture's width.
+    const FRAME: f64 = 0.212;
+    let low = picture.iter().fold(DVec2::INFINITY, |low, at| low.min(*at));
+    let high = picture
+        .iter()
+        .fold(DVec2::NEG_INFINITY, |high, at| high.max(*at));
+    let width = (high.x - low.x) * FRAME;
+    let (low, high) = (low - width, high + width);
+    [low.x, low.y, high.x, high.y].map(|value| value as f32)
 }
 
 /// For blending all channels alike.

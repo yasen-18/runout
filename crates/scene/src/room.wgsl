@@ -5,7 +5,8 @@ struct Room {
     bulb: vec4f,
     // Exposure factor, log2 of the table's ends, table size.
     tone: vec4f,
-    // How far the cover and the text have faded to their new state.
+    // How far cover, stack and text have faded to their new state, and 1 if lyrics are only behind
+    // the label.
     fade: vec4f,
     // Cosine and sine of the record's angle, number of lights, and within how many pixels an edge
     // pixel of a cover finds one that is all cover.
@@ -21,11 +22,14 @@ struct Room {
     stand: vec4f,
     // Colour of the text and how dark the edge around it is.
     ink: vec4f,
+    // Left, top, right and bottom of the frame on the wall in pixels.
+    frame: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> room: Room;
 @group(0) @binding(1) var layers: texture_2d_array<f32>;
-// Layer 0: what `areas` in pictures.rs gives. Layer 1, only without background: how much of the
+// Layer 0: what `areas` in pictures.rs gives, and in alpha how much of the pixel is one of the
+// things. Layer 1, only without background: how much of the
 // pixel is one of the things, and how dark their shadow is.
 @group(0) @binding(2) var masks: texture_2d_array<f32>;
 @group(0) @binding(3) var tone_table: texture_3d<f32>;
@@ -43,7 +47,8 @@ struct Room {
 // The lights around the stack with so many records in it: only that part of the screen, or the same
 // as `layers` with all of them.
 @group(0) @binding(14) var stack_layers: texture_2d_array<f32>;
-// Only that part of the screen. Layer 0: what `sleeves` in pictures.rs gives. Layer 1: as in `masks`.
+// Only that part of the screen. Layer 0: what `sleeves` in pictures.rs gives, and alpha as in
+// `masks`. Layer 1: as in `masks`.
 @group(0) @binding(15) var stack_masks: texture_2d_array<f32>;
 
 // One triangle that covers the screen; the scissor rectangle cuts it down.
@@ -276,8 +281,10 @@ fn fragment_text(@builtin(position) position: vec4f) -> @location(0) vec4f {
 // ---------------------------------------------------------------- lyrics
 
 struct Lyrics {
-    // Left, top, width and height in pixels.
+    // Their middle on the screen and half their size, in pixels.
     place: vec4f,
+    // Cosine and sine of how far they lean back, and how far the eye is from them in pixels.
+    tilt: vec4f,
     // Colour of the text and how strong the edge around it is.
     ink: vec4f,
     // Colour of the edge, and how solid everything is.
@@ -289,19 +296,67 @@ struct Lyrics {
 @group(0) @binding(0) var<uniform> lyrics: Lyrics;
 @group(0) @binding(2) var smooth_sampler: sampler;
 
+// The room they are in, and its things before and after a change of the stack.
+@group(1) @binding(0) var<uniform> behind: Room;
+@group(1) @binding(1) var things: texture_2d_array<f32>;
+@group(1) @binding(2) var stack_from: texture_2d_array<f32>;
+@group(1) @binding(3) var stack_to: texture_2d_array<f32>;
+
 fn verse(layer: u32, at: vec2f, down: f32) -> vec2f {
-    // Between two rows of pixels while it slides.
-    let place = vec2f(at.x, at.y - down) / lyrics.place.zw;
+    // Between pixels while it slides or is turned.
+    let place = vec2f(at.x, at.y - down) / (2.0 * lyrics.place.zw) + 0.5;
     if any(place < vec2f(0.0)) || any(place > vec2f(1.0)) {
         return vec2f(0.0);
     }
     return textureSampleLevel(words, smooth_sampler, place, layer, 0.0).rg;
 }
 
+fn sleeve_or_thing(masks_: texture_2d_array<f32>, at: vec2i) -> f32 {
+    let mask = textureLoad(masks_, at, 0, 0);
+    return max(mask.a, mask.g + mask.b);
+}
+
+// Where the line of sight through a point on the screen meets the leaning paper.
+fn on_paper(position: vec2f) -> vec2f {
+    let offset = position - lyrics.place.xy;
+    let lean = lyrics.tilt;
+    let down = offset.y * lean.z / (lean.x * lean.z + offset.y * lean.y);
+    return vec2f(offset.x * (1.0 - down * lean.y / lean.z), down);
+}
+
+// How much of the pixel shows what is behind all things.
+fn uncovered(position: vec2f) -> f32 {
+    let pixel = vec2i(position);
+    let mask = textureLoad(things, pixel, 0, 0);
+    if behind.fade.w > 0.0 {
+        return 1.0 - mask.g;
+    }
+    // Nearest to the camera the cover on the stand is only in the masks for the art.
+    var covered = max(mask.a, mask.r);
+    let at = pixel - vec2i(behind.stack.xy);
+    if all(at >= vec2i(0)) && all(at < vec2i(behind.stack.zw)) {
+        covered = max(mask.r, mix(sleeve_or_thing(stack_from, at), sleeve_or_thing(stack_to, at), behind.fade.y));
+    }
+    let inside = min(position - behind.frame.xy, behind.frame.zw - position);
+    return (1.0 - covered) * (1.0 - saturate(min(inside.x, inside.y) + 0.5));
+}
+
 @fragment
 fn fragment_lyrics(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let at = position.xy - lyrics.place.xy;
-    let share = verse(0u, at, lyrics.layers.z) * lyrics.layers.x + verse(1u, at, lyrics.layers.w) * lyrics.layers.y;
+    let free = uncovered(position.xy);
+    if free <= 0.0 {
+        return vec4f(0.0);
+    }
+    // Leaning packs several rows of the paper into one pixel.
+    let taps = select(4, 1, lyrics.tilt.y == 0.0);
+    var share = vec2f(0.0);
+    for (var i = 0; i < taps; i++) {
+        let down = (f32(i) + 0.5) / f32(taps) - 0.5;
+        let at = on_paper(position.xy + vec2f(0.0, down));
+        share += verse(0u, at, lyrics.layers.z) * lyrics.layers.x + verse(1u, at, lyrics.layers.w) * lyrics.layers.y;
+    }
+    share /= f32(taps);
     let edge = (1.0 - share.r) * share.g * lyrics.ink.a;
-    return vec4f(lyrics.ink.rgb * share.r + lyrics.edge.rgb * edge, share.r + edge) * lyrics.edge.a;
+    let solid = lyrics.edge.a * free;
+    return vec4f(lyrics.ink.rgb * share.r + lyrics.edge.rgb * edge, share.r + edge) * solid;
 }

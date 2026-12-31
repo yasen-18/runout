@@ -119,17 +119,18 @@ fn everything_can_be_done_from_the_keyboard() {
     window.press(VK_SPACE);
     assert!(settings().lyrics.on && window.is_enabled(Action::LyricsSize));
     let mut lyrics = settings().lyrics;
-    for _ in 0..4 {
+    for _ in 0..5 {
         window.press(VK_TAB);
         window.press(VK_RIGHT);
     }
-    (lyrics.size, lyrics.transparency, lyrics.across, lyrics.down) = (1.05, 0.05, 0.02, 0.02);
+    (lyrics.size, lyrics.transparency, lyrics.across, lyrics.down) = (1.05, 0.45, 0.02, 0.02);
+    lyrics.tilt = 25.0;
     window.press(VK_TAB);
     window.press(VK_RIGHT);
     lyrics.ink = Ink::Light;
     window.press(VK_TAB);
     window.press(VK_SPACE);
-    lyrics.neighbours = false;
+    lyrics.neighbours = true;
     window.press(VK_TAB);
     window.press(VK_RIGHT);
     lyrics.delay = 0.1;
