@@ -142,20 +142,24 @@ impl Area {
         })
     }
 
-    /// The screen pixels whose middle lies in a part of the source picture, given as left, top, width
-    /// and height in its pixels.
+    /// The screen pixels made only from a part of the source picture, given as left, top, width and
+    /// height in its pixels. See `Axis` for how far a screen pixel reaches.
     pub fn inside(part: [u32; 4], fit: &Fit, screen: (u32, u32)) -> Option<Self> {
         let [x, y, width, height] = part.map(f64::from);
         let limit = DVec2::new(f64::from(screen.0), f64::from(screen.1));
-        let first_after = |corner: DVec2| {
-            let corner = (corner - fit.origin) * fit.scale;
-            (corner - 0.5).ceil().clamp(DVec2::ZERO, limit).as_uvec2()
-        };
-        let low = first_after(DVec2::new(x, y));
-        let size = first_after(DVec2::new(x + width, y + height)) - low;
+        let (low, high) = (DVec2::new(x, y), DVec2::new(x + width, y + height));
+        // Nothing is missing beyond the edge of the whole picture.
+        let reach = (1.0 / fit.scale).max(1.0) - 0.5;
+        let low = low + DVec2::select(low.cmple(DVec2::ZERO), DVec2::ZERO, DVec2::splat(reach));
+        let high = high - DVec2::select(high.cmpge(fit.source), DVec2::ZERO, DVec2::splat(reach));
+        // From source pixels to the numbers of screen pixels, whose middles are at .5.
+        let number = |corner: DVec2| (corner - fit.origin) * fit.scale - 0.5;
+        let first = number(low).ceil().clamp(DVec2::ZERO, limit).as_uvec2();
+        let end = (number(high).floor() + 1.0).clamp(DVec2::ZERO, limit);
+        let size = end.as_uvec2().saturating_sub(first);
         (size.x > 0 && size.y > 0).then_some(Self {
-            x: low.x,
-            y: low.y,
+            x: first.x,
+            y: first.y,
             width: size.x,
             height: size.y,
         })
@@ -285,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn a_part_of_the_source_covers_the_pixels_whose_middle_is_in_it() {
+    fn a_part_of_the_source_covers_the_pixels_made_only_from_it() {
         let area = |x, y, width, height| {
             Some(Area {
                 x,
@@ -309,7 +313,7 @@ mod tests {
         let small = Fit::cover((100, 50), (50, 25));
         assert_eq!(
             Area::inside([11, 0, 4, 50], &small, (50, 25)),
-            area(5, 0, 2, 25)
+            area(6, 0, 1, 25)
         );
     }
 

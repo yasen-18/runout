@@ -134,6 +134,7 @@ impl Pictures {
     /// stand. Green and blue: how much of the pixel is label and picture. Alpha is 0.
     pub fn areas(&self, masks: &Masks, brightness: &Brightness, area: &Area) -> Vec<u8> {
         let width = self.size.0 as usize;
+        let size = (width, self.size.1 as usize);
         let source = masks.0.as_chunks::<4>().0;
         let mut output = Vec::with_capacity(area.width as usize * area.height as usize * 4);
         let (columns, rows) = self.axes(area);
@@ -151,8 +152,10 @@ impl Pictures {
                         255 => 1.0,
                         _ => {
                             let coverage = f32::from(cover) / 255.0;
-                            let is_behind = |at: usize| source[at][0] == 0;
-                            share_of_light(&brightness.0, width, (x, y), coverage, is_behind)
+                            let behind = around((x, y), size, 2).filter(|at| source[*at][0] == 0);
+                            mean(behind.map(|at| brightness.0[at])).map_or(coverage, |behind| {
+                                share_of_light(brightness.0[at], (1.0 - coverage) * behind)
+                            })
                         }
                     };
                     *pixel = [share * light, light, f32::from(label), f32::from(picture)];
@@ -275,61 +278,73 @@ fn sleeves_of(
     place: (usize, usize),
 ) -> [f32; RECENT] {
     let mut shares = [0.0; RECENT];
-    let Some((index, coverage)) = sleeve(masks[place.1 * width + place.0][3]) else {
-        return shares;
-    };
-    shares[index] = coverage;
-    if coverage == 1.0 {
+    let here = place.1 * width + place.0;
+    let size = (width, masks.len() / width);
+    let found = sleeve(masks[here][3]);
+    if let Some((index, 1.0)) = found {
+        shares[index] = 1.0;
         return shares;
     }
-    // The rest of the pixel belongs to what most pixels next to it show, besides this sleeve: another
-    // one, or the desk, which counts last here.
+    // How many pixels next to it each sleeve fills, and then how many show only the desk.
     let mut nearby = [0; RECENT + 1];
-    for at in around(place, (width, masks.len() / width), 1) {
+    let mut touching = None;
+    for at in around(place, size, 1) {
         match sleeve(masks[at][3]) {
-            Some((other, share)) if other != index && share >= 0.5 => nearby[other] += 1,
+            Some((other, share)) => {
+                touching = Some(other);
+                nearby[other] += usize::from(share >= 0.5);
+            }
             None => nearby[RECENT] += 1,
-            _ => {}
         }
     }
+    // Pixels at an edge may have caught light from both sides, so the desk is only bare further away.
+    let is_desk = |at: usize| {
+        let column = (at % width, at / width);
+        masks[at][3] == 0 && around(column, size, 1).all(|at| masks[at][3] == 0)
+    };
+    let light = brightness[here];
+    let Some((index, coverage)) = found else {
+        // Cleaning the noise from the light smears a little paper over the edge.
+        if let Some(index) = touching {
+            let desk = around(place, size, 3).filter(|at| is_desk(*at));
+            let brightest = desk.map(|at| brightness[at]).reduce(f32::max);
+            shares[index] = brightest.map_or(0.0, |desk| share_of_light(light, desk));
+        }
+        return shares;
+    };
+    // The rest of the pixel belongs to what most pixels next to it show, besides this sleeve.
+    nearby[index] = 0;
     let most = (0..RECENT).fold(
         RECENT,
         |most, i| {
             if nearby[i] > nearby[most] { i } else { most }
         },
     );
-    if most == RECENT {
-        let is_behind = |at: usize| masks[at][3] == 0;
-        shares[index] = share_of_light(brightness, width, place, coverage, is_behind);
-    } else {
-        shares[most] = 1.0 - coverage;
+    let behind = around(place, size, 3).filter(|at| match most {
+        RECENT => is_desk(*at),
+        other => sleeve(masks[*at][3]) == Some((other, 1.0)),
+    });
+    shares[index] = mean(behind.map(|at| brightness[at])).map_or(coverage, |behind| {
+        share_of_light(light, (1.0 - coverage) * behind)
+    });
+    if most < RECENT {
+        shares[most] = 1.0 - shares[index];
     }
     shares
 }
 
-/// Where a cover fills only part of a source pixel: how much of the light there comes from the cover.
-/// What lies behind it is taken to be as bright as right next to the cover.
-fn share_of_light(
-    brightness: &[f32],
-    width: usize,
-    (x, y): (usize, usize),
-    coverage: f32,
-    is_behind: impl Fn(usize) -> bool,
-) -> f32 {
-    let (mut behind, mut count) = (0.0, 0.0);
-    for at in around((x, y), (width, brightness.len() / width), 2) {
-        if is_behind(at) {
-            behind += brightness[at];
-            count += 1.0;
-        }
+/// How much of a pixel's light comes from a cover, if this much comes from what lies behind it.
+fn share_of_light(light: f32, behind: f32) -> f32 {
+    if light > 0.0 {
+        (1.0 - behind / light).clamp(0.0, 1.0)
+    } else {
+        0.0
     }
-    let light = brightness[y * width + x];
-    if count == 0.0 || light <= 0.0 {
-        return coverage;
-    }
-    // Files whose edge pixels hold only one side's light would come out too low where it is brighter
-    // behind the cover, and leave a rim of paper.
-    (1.0 - (1.0 - coverage) * behind / count / light).max(coverage)
+}
+
+fn mean(values: impl Iterator<Item = f32>) -> Option<f32> {
+    let (sum, count) = values.fold((0.0, 0.0), |(sum, count), value| (sum + value, count + 1.0));
+    (count > 0.0).then(|| sum / count)
 }
 
 /// The two sleeves that give a pixel most of its light. Red: the first one's number plus 8 times the
@@ -348,7 +363,7 @@ fn pack_sleeves(lights: &[f32; RECENT + 1]) -> [u8; 4] {
     // Where three meet, the third one's share goes to the other two, never to bare paper.
     let share = (sleeves.iter().sum::<f32>() / all[0]).min(1.0) * 255.0;
     let pair = sleeves[first] + sleeves[second];
-    if pair <= 0.0 {
+    if share < 0.5 {
         return [0; 4];
     }
     let of_second = (share * sleeves[second] / pair).round();
@@ -487,21 +502,6 @@ mod tests {
     }
 
     #[test]
-    fn the_edge_of_a_cover_counts_by_light() {
-        let share = |brightness: &[f32]| {
-            share_of_light(brightness, brightness.len(), (1, 0), 0.5, |at| at == 0)
-        };
-        // Half of the middle pixel is a cover ten times as bright as what is behind it.
-        assert!((share(&[1.0, 5.5, 10.0]) - 10.0 / 11.0).abs() < 1e-3);
-        // The pixel holds only the cover's light, and it is brighter behind it.
-        assert_eq!(share(&[9.0, 1.0, 1.0]), 0.5);
-        // The pixel holds only the light from behind.
-        assert_eq!(share(&[1.0, 1.0, 10.0]), 0.5);
-        let nothing_behind = share_of_light(&[5.5, 10.0], 2, (0, 0), 0.5, |_| false);
-        assert_eq!(nothing_behind, 0.5);
-    }
-
-    #[test]
     fn the_rest_of_an_edge_goes_to_its_neighbour() {
         assert_eq!(sleeve(0), None);
         assert_eq!(sleeve(1), Some((0, 0.025)));
@@ -509,16 +509,29 @@ mod tests {
         assert_eq!(sleeve(41), Some((1, 0.025)));
         assert_eq!(sleeve(201), None);
 
-        let shares = |alphas: [u8; 3]| {
+        // A row of pixels; the middle one has the light it should have.
+        let shares = |alphas: [u8; 7], lights: [f32; 7]| {
             let masks = alphas.map(|alpha| [0, 0, 0, alpha]);
-            sleeves_of(&masks, &[1.0; 3], 3, (1, 0))
+            sleeves_of(&masks, &lights, 7, (3, 0)).map(|share| (share * 100.0).round())
         };
+        let even = [1.0; 7];
         // Three quarters of the second sleeve, on the first one and on the desk.
-        assert_eq!(shares([40, 70, 80]), [0.25, 0.75, 0.0, 0.0, 0.0]);
-        assert_eq!(shares([0, 70, 80]), [0.0, 0.75, 0.0, 0.0, 0.0]);
-        // Only its edge on the desk.
-        assert_eq!(shares([0, 50, 80]), [0.0, 0.25, 0.0, 0.0, 0.0]);
-        assert_eq!(shares([120, 80, 120]), [0.0, 1.0, 0.0, 0.0, 0.0]);
+        let on_first = [40, 40, 40, 70, 80, 80, 80];
+        assert_eq!(shares(on_first, even), [25.0, 75.0, 0.0, 0.0, 0.0]);
+        let on_desk = [0, 0, 0, 70, 80, 80, 80];
+        assert_eq!(shares(on_desk, even), [0.0, 75.0, 0.0, 0.0, 0.0]);
+        // The paper is ten times as bright as the desk, and so is nearly all of the light.
+        let bright = [1.0, 1.0, 1.0, 7.75, 10.0, 10.0, 10.0];
+        assert_eq!(shares(on_desk, bright), [0.0, 97.0, 0.0, 0.0, 0.0]);
+        // Or the desk is.
+        let dark = [10.0, 10.0, 10.0, 3.25, 1.0, 1.0, 1.0];
+        assert_eq!(shares(on_desk, dark), [0.0, 23.0, 0.0, 0.0, 0.0]);
+        // Paper smeared over the edge.
+        let beyond = [0, 0, 0, 0, 80, 80, 80];
+        let smeared = [1.0, 1.0, 1.0, 1.25, 10.0, 10.0, 10.0];
+        assert_eq!(shares(beyond, smeared), [0.0, 20.0, 0.0, 0.0, 0.0]);
+        assert_eq!(shares(beyond, even), [0.0; RECENT]);
+        assert_eq!(shares([0; 7], bright), [0.0; RECENT]);
     }
 
     #[test]
