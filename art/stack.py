@@ -21,6 +21,11 @@ SLEEVES = 5
 # x, y, width and height in pixels of a picture 1440 high, from --find
 AREAS = {
     ("evening", "wide"): (1408, 576, 1024, 800),
+    ("evening", "mid"): (1632, 496, 928, 944),
+    ("evening", "close"): (1824, 288, 736, 1152),
+    ("day", "wide"): (1408, 576, 1024, 800),
+    ("day", "mid"): (1632, 496, 928, 944),
+    ("day", "close"): (1824, 288, 736, 1152),
 }
 # The area's outer pixels go over into the main picture, so that no seam shows. At 1440
 RAMP = 32
