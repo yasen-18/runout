@@ -1,5 +1,5 @@
 //! Changes the number of records in the stack many times, without a window, and prints memory and the
-//! slowest draw calls. `many-stacks [changes] [assets]`; the covers stay the same, so what counts is
+//! slowest draw calls, with how many frames after a change they came. `many-stacks [changes] [assets]`; the covers stay the same, so what counts is
 //! the loading of the stack.
 
 use std::sync::Arc;
@@ -40,10 +40,10 @@ fn main() -> Result<(), Error> {
         // Every step up and down, small and large.
         let count = [0, 1, 2, 3, 4, 5, 3, 1, 4, 2][number as usize % 10];
         handle.update(|state| state.recent = covers[..count].to_vec());
-        for _ in 0..BETWEEN {
+        for frame in 0..BETWEEN {
             let start = Instant::now();
             scene.draw(&screen.target(), &screen.view(), start)?;
-            times.push(start.elapsed().as_secs_f64() * 1e3);
+            times.push((start.elapsed().as_secs_f64() * 1e3, frame));
             screen.finish()?;
             std::thread::sleep(FRAME.saturating_sub(start.elapsed()));
         }
@@ -51,14 +51,16 @@ fn main() -> Result<(), Error> {
             println!("{number:3} changes: {} MB", memory());
         }
     }
-    times.sort_by(f64::total_cmp);
-    let worst = times.iter().rev().take(5);
-    let worst: Vec<_> = worst.map(|time| format!("{time:.1}")).collect();
+    times.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let worst = times.iter().rev().take(8);
+    let worst: Vec<_> = worst
+        .map(|time| format!("{:.1} ms at {}", time.0, time.1))
+        .collect();
     println!(
-        "draw call: median {:.1} ms, slowest {} ms of {} frames",
-        times[times.len() / 2],
-        worst.join(", "),
-        times.len()
+        "draw call: median {:.1} ms, slowest of {} frames: {}",
+        times[times.len() / 2].0,
+        times.len(),
+        worst.join(", ")
     );
     Ok(())
 }
