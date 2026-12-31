@@ -12,9 +12,11 @@ use windows::Win32::System::Threading::{
     GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_TogglePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationRangeValuePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
+    IUIAutomationValuePattern, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_LegacyIAccessiblePatternId, UIA_RadioButtonControlTypeId, UIA_RangeValuePatternId,
+    UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     IsWindowEnabled, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
@@ -37,6 +39,8 @@ fn board(settings: Settings) -> Arc<Board> {
 }
 
 fn open(board: &Arc<Board>, dpi: u32) -> Box<Window> {
+    // SAFETY: this thread belongs to the test and ends with it.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let opening = Opening {
         out_of_sight: true,
         dpi: Some(dpi),
@@ -164,27 +168,69 @@ fn everything_can_be_done_from_the_keyboard() {
     assert!(window.handle.get().is_invalid(), "still open");
 }
 
-/// What screen readers are told: the kind, the name and whether it is on.
-fn told(handles: Vec<isize>) -> Result<Vec<(i32, String, Option<bool>)>> {
-    // SAFETY: plain COM calls on live objects, on a thread of its own that ends right after.
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let reader: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-        let tell = |handle: &isize| {
-            let part = reader.ElementFromHandle(HWND(*handle as *mut c_void))?;
-            let toggle: Result<IUIAutomationTogglePattern> =
-                part.GetCurrentPatternAs(UIA_TogglePatternId);
-            let choice: Result<IUIAutomationSelectionItemPattern> =
-                part.GetCurrentPatternAs(UIA_SelectionItemPatternId);
-            let is_on = match (toggle, choice) {
-                (Ok(toggle), _) => Some(toggle.CurrentToggleState()?.0 == 1),
-                (_, Ok(choice)) => Some(choice.CurrentIsSelected()?.as_bool()),
-                _ => None,
-            };
-            let name = part.CurrentName()?.to_string();
-            Ok((part.CurrentControlType()?.0, name, is_on))
+/// Asks like a screen reader, from another thread, while the window goes on working.
+fn ask<T: Send + 'static>(
+    window: &Window,
+    question: impl FnOnce(&IUIAutomation) -> Result<T> + Send + 'static,
+) -> T {
+    let reader = std::thread::spawn(move || {
+        // SAFETY: plain COM calls, on a thread of its own that ends right after.
+        let reader = unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?
         };
-        handles.iter().map(tell).collect()
+        question(&reader)
+    });
+    while !reader.is_finished() {
+        window.settle();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let answer = reader.join().expect("the reader's thread");
+    answer.expect("an answer")
+}
+
+fn element(reader: &IUIAutomation, handle: isize) -> Result<IUIAutomationElement> {
+    // SAFETY: a stale handle is refused.
+    unsafe { reader.ElementFromHandle(HWND(handle as *mut c_void)) }
+}
+
+#[derive(Debug, PartialEq)]
+struct Told {
+    kind: i32,
+    name: String,
+    is_on: Option<bool>,
+    /// The words for where a slider is, for newer and for older readers.
+    value: Option<String>,
+    older_value: Option<String>,
+}
+
+fn told(part: &IUIAutomationElement) -> Result<Told> {
+    // SAFETY: plain COM calls on live objects.
+    unsafe {
+        let toggle: Result<IUIAutomationTogglePattern> =
+            part.GetCurrentPatternAs(UIA_TogglePatternId);
+        let choice: Result<IUIAutomationSelectionItemPattern> =
+            part.GetCurrentPatternAs(UIA_SelectionItemPatternId);
+        let is_on = match (toggle, choice) {
+            (Ok(toggle), _) => Some(toggle.CurrentToggleState()?.0 == 1),
+            (_, Ok(choice)) => Some(choice.CurrentIsSelected()?.as_bool()),
+            _ => None,
+        };
+        let value: Result<IUIAutomationValuePattern> = part.GetCurrentPatternAs(UIA_ValuePatternId);
+        let older: IUIAutomationLegacyIAccessiblePattern =
+            part.GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId)?;
+        let older = older.CurrentValue()?.to_string();
+        Ok(Told {
+            kind: part.CurrentControlType()?.0,
+            name: part.CurrentName()?.to_string(),
+            is_on,
+            value: value
+                .ok()
+                .map(|value| value.CurrentValue())
+                .transpose()?
+                .map(|value| value.to_string()),
+            older_value: (!older.is_empty()).then_some(older),
+        })
     }
 }
 
@@ -193,26 +239,76 @@ fn screen_readers_know_every_control() {
     let board = board(Settings::default());
     let window = open(&board, 96);
     let handles = window.handles.borrow().clone();
-    let handles = handles.iter().map(|handle| handle.0 as isize).collect();
-    let reader = std::thread::spawn(move || told(handles));
-    while !reader.is_finished() {
-        window.settle();
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let told = reader.join().expect("the reader's thread").expect("told");
+    let handles: Vec<_> = handles.iter().map(|handle| handle.0 as isize).collect();
+    let whole = window.handle.get().0 as isize;
+    let (title, answers) = ask(&window, move |reader| {
+        // SAFETY: a plain COM call on a live object.
+        let title = unsafe { element(reader, whole)?.CurrentName() }?.to_string();
+        let answers = handles
+            .iter()
+            .map(|handle| told(&element(reader, *handle)?));
+        Ok((title, answers.collect::<Result<Vec<_>>>()?))
+    });
+    assert_eq!(title, "Runout");
     let shown = window.shown.borrow();
-    for (control, (kind, name, is_on)) in window.controls.iter().zip(told) {
-        println!("{kind} {name} {is_on:?}");
-        let (wanted, has_state) = match control.kind {
+    for (control, answer) in window.controls.iter().zip(answers) {
+        let (kind, has_state) = match control.kind {
             Kind::Radio | Kind::Card => (UIA_RadioButtonControlTypeId, true),
             Kind::Switch => (UIA_CheckBoxControlTypeId, true),
             Kind::Button => (UIA_ButtonControlTypeId, false),
             Kind::Slider => (UIA_SliderControlTypeId, false),
         };
-        assert_eq!((kind, &*name), (wanted.0, control.name));
-        let state = has_state.then(|| shown.is_on(control.action));
-        assert_eq!(is_on, state, "{name}");
+        let value =
+            (control.kind == Kind::Slider).then(|| sliders::text(&shown.settings, control.action));
+        let wanted = Told {
+            kind: kind.0,
+            name: control.name.into(),
+            is_on: has_state.then(|| shown.is_on(control.action)),
+            value: value.clone(),
+            older_value: value,
+        };
+        assert_eq!(answer, wanted);
     }
+}
+
+#[test]
+fn helpers_can_move_a_slider_and_hear_its_new_value() {
+    let mut settings = Settings::default();
+    settings.lyrics.on = true;
+    let board = board(settings);
+    let window = open(&board, 96);
+    let tilt = |i: &Control| i.action == Action::LyricsTilt;
+    let i = window.controls.iter().position(tilt).expect("a control");
+    let slider = window.handles.borrow()[i].0 as isize;
+    // By the place of the knob, as programs for speaking to the computer do it.
+    let (place, after) = ask(&window, move |reader| {
+        let part = element(reader, slider)?;
+        // SAFETY: plain COM calls on live objects.
+        unsafe {
+            let range: IUIAutomationRangeValuePattern =
+                part.GetCurrentPatternAs(UIA_RangeValuePatternId)?;
+            range.SetValue(50.0)?;
+            Ok((range.CurrentValue()?, told(&part)?))
+        }
+    });
+    assert_eq!((place, board.store.get().lyrics.tilt), (50.0, 0.0));
+    let upright = Some("Upright".to_string());
+    assert_eq!((after.value, after.older_value), (upright.clone(), upright));
+    // By the words.
+    let (nonsense, after) = ask(&window, move |reader| {
+        let part = element(reader, slider)?;
+        // SAFETY: plain COM calls on live objects.
+        unsafe {
+            let words: IUIAutomationValuePattern = part.GetCurrentPatternAs(UIA_ValuePatternId)?;
+            let nonsense = words.SetValue(&"sideways".into());
+            words.SetValue(&"35° back".into())?;
+            Ok((nonsense, told(&part)?))
+        }
+    });
+    assert!(nonsense.is_err());
+    assert_eq!(board.store.get().lyrics.tilt, 35.0);
+    let back = Some("35° back".to_string());
+    assert_eq!((after.value, after.older_value), (back.clone(), back));
 }
 
 #[test]

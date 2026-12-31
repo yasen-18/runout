@@ -9,11 +9,12 @@ mod draw;
 mod layout;
 mod photo;
 pub mod picture;
+mod readers;
 mod sliders;
 #[cfg(test)]
 mod tests;
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -52,11 +53,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SW_RESTORE, SW_SHOW,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UISF_HIDEFOCUS, WA_INACTIVE,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DPICHANGED,
-    WM_GETMINMAXINFO, WM_HSCROLL, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NOTIFY, WM_PAINT,
-    WM_QUERYUISTATE, WM_SETFOCUS, WM_SETICON, WM_USER, WM_VSCROLL, WNDCLASSW, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_NOACTIVATE, WS_GROUP, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
+    WM_GETMINMAXINFO, WM_GETOBJECT, WM_HSCROLL, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY,
+    WM_NOTIFY, WM_PAINT, WM_QUERYUISTATE, WM_SETFOCUS, WM_SETICON, WM_USER, WM_VSCROLL, WNDCLASSW,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_NOACTIVATE, WS_GROUP,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -64,6 +65,7 @@ use crate::board::{Board, WM_CHANGED, WM_COME_FORWARD};
 use crate::log;
 use draw::{GROUND, Look, Painter, Shown};
 use layout::{Action, Area, Control, HEIGHT, Kind, WIDTH};
+use readers::Readers;
 use sliders::Scale;
 
 const CLASS: PCWSTR = w!("RunoutSettings");
@@ -111,6 +113,7 @@ struct Window {
     scroll: Cell<f32>,
     /// Which control had the keyboard when the window lost it.
     last_focus: Cell<HWND>,
+    readers: OnceCell<Readers>,
     /// A file dialog is open. It needs this window until it is closed.
     choosing: Cell<bool>,
 }
@@ -228,6 +231,7 @@ impl Window {
             dpi: Cell::new(96),
             scroll: Cell::new(0.0),
             last_focus: Cell::default(),
+            readers: OnceCell::new(),
             choosing: Cell::new(false),
         });
 
@@ -401,6 +405,15 @@ impl Window {
             }
             handles.push(handle);
         }
+        let sliders: Vec<_> = self
+            .controls
+            .iter()
+            .zip(&handles)
+            .filter(|(control, _)| control.kind == Kind::Slider)
+            .map(|(control, handle)| (*handle, control.action))
+            .collect();
+        self.readers
+            .get_or_init(|| Readers::new(parent, &sliders, &self.board.store));
         self.handles.replace(handles);
         self.show_choices();
         Ok(())
@@ -517,6 +530,11 @@ impl Window {
                 Kind::Slider => {
                     let value = sliders::value(&shown.settings, control.action);
                     let step = Scale::of(control.action).map_or(0, |scale| scale.step_for(value));
+                    // Before it moves, as moving makes screen readers ask. If the user moved it,
+                    // they get their answer only after this.
+                    if let Some(readers) = self.readers.get() {
+                        readers.tell(handle, &sliders::text(&shown.settings, control.action));
+                    }
                     if send(handle, TBM_GETPOS, 0, 0) != step as isize {
                         send(handle, TBM_SETPOS, 1, step as isize);
                     }
@@ -879,6 +897,12 @@ impl Window {
             WM_CHANGED => self.refresh(),
             WM_COME_FORWARD => self.come_forward(),
             WM_CLOSE => self.close(),
+            WM_GETOBJECT => return self.readers.get()?.answer(wparam, lparam),
+            WM_DESTROY => {
+                if let Some(readers) = self.readers.get() {
+                    readers.leave();
+                }
+            }
             _ => return None,
         }
         Some(LRESULT(0))
