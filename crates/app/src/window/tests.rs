@@ -209,12 +209,7 @@ fn screen_readers_know_every_control() {
             Kind::Button => (UIA_ButtonControlTypeId, false),
             Kind::Slider => (UIA_SliderControlTypeId, false),
         };
-        assert_eq!(kind, wanted.0, "{}", control.name);
-        // Windows names a slider after a label window in front of it, and there is none here, so
-        // sliders have no name yet.
-        if control.kind != Kind::Slider {
-            assert_eq!(name, control.name);
-        }
+        assert_eq!((kind, &*name), (wanted.0, control.name));
         let state = has_state.then(|| shown.is_on(control.action));
         assert_eq!(is_on, state, "{name}");
     }

@@ -36,6 +36,7 @@ use windows::Win32::UI::Controls::{
     InitCommonControlsEx, LIM_LARGE, LIM_SMALL, LoadIconMetric, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR,
     SetScrollInfo, SetWindowTheme, TBM_GETCHANNELRECT, TBM_GETTHUMBRECT, TBM_SETLINESIZE,
     TBM_SETPAGESIZE, TBM_SETPOS, TBM_SETRANGE, TBS_NOTICKS, TRACKBAR_CLASSW, WC_BUTTONW,
+    WC_STATICW,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI,
@@ -355,6 +356,26 @@ impl Window {
             let mut style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(own_style);
             if control.starts_group {
                 style |= WS_GROUP;
+            }
+            if control.kind == Kind::Slider {
+                // Screen readers name a slider after the label in front of it, seen or not.
+                // SAFETY: a child of our own window; the strings outlive the call.
+                unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        WC_STATICW,
+                        &HSTRING::from(control.name),
+                        WS_CHILD,
+                        0,
+                        0,
+                        0,
+                        0,
+                        Some(parent),
+                        None,
+                        Some(module()?),
+                        None,
+                    )
+                }?;
             }
             // SAFETY: a child of our own window; the strings outlive the call.
             let handle = unsafe {
