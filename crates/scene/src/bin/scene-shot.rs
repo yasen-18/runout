@@ -27,6 +27,10 @@ const USAGE: &str = "scene-shot [--assets assets] [--out target/proto/scene.png]
   --paused           record at rest
   --still            animation off
   --title, --artist  text
+  --volume 0.5       how far the knob is turned up, 0 to 1
+  --knob-lit         as if the pointer were on the knob
+  --turn             keep turning the knob, to measure that
+  --lamp-off         the lamp of the evening is out
   --lyrics           also show invented lyrics, which go on with --change
   --lyrics-size 1, --lyrics-opacity 1, --lyrics-shift 0x0, --lyrics-ink light|dark,
   --lyrics-tilt 45, --around
@@ -50,6 +54,10 @@ struct Options {
     line: Option<String>,
     lyrics_style: LyricsStyle,
     measure: bool,
+    volume: f32,
+    knob_lit: bool,
+    turn: bool,
+    lamp_on: bool,
 }
 
 fn options() -> Result<Options, Error> {
@@ -71,6 +79,10 @@ fn options() -> Result<Options, Error> {
         line: None,
         lyrics_style: LyricsStyle::default(),
         measure: false,
+        volume: 0.5,
+        knob_lit: false,
+        turn: false,
+        lamp_on: true,
     };
     let mut arguments = std::env::args().skip(1);
     while let Some(name) = arguments.next() {
@@ -136,6 +148,10 @@ fn options() -> Result<Options, Error> {
             "--lyrics-tilt" => options.lyrics_style.tilt = value()?.parse()?,
             "--around" => options.lyrics_style.neighbours = true,
             "--measure" => options.measure = true,
+            "--volume" => options.volume = value()?.parse::<f32>()?.clamp(0.0, 1.0),
+            "--knob-lit" => options.knob_lit = true,
+            "--turn" => options.turn = true,
+            "--lamp-off" => options.lamp_on = false,
             _ => return Err(format!("unknown option {name}\n{USAGE}").into()),
         }
     }
@@ -227,6 +243,9 @@ fn main() -> Result<(), Error> {
         show_text: options.show_text,
         lyrics: options.lyrics.then(|| verse(0, &options.line)),
         lyrics_style: options.lyrics_style,
+        volume: options.volume,
+        knob_lit: options.knob_lit,
+        lamp_on: options.lamp_on,
     });
 
     let screen = Offscreen::new(options.size)?;
@@ -273,6 +292,9 @@ fn main() -> Result<(), Error> {
                 state.artist = "Marrow & Pine".into();
                 state.lyrics = options.lyrics.then(|| verse(1, &options.line));
             });
+        }
+        if options.turn {
+            handle.update(|state| state.volume = 0.5 - 0.5 * (time as f32).cos());
         }
         if options.measure {
             // Real pacing, so that the GPU runs at the speed it would have in use.

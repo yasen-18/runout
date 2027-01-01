@@ -25,6 +25,7 @@ const HARDLY_ANY_LIGHT: f32 = 1e-6;
 /// room.bin, masks.png and cutout.png of one folder.
 pub struct Pictures {
     pub folder: PathBuf,
+    light: &'static str,
     pub size: (u32, u32),
     pub lights: usize,
     /// Screen pixels per source pixel.
@@ -44,11 +45,18 @@ impl Pictures {
     pub fn new(folder: PathBuf, size: (u32, u32), lights: usize, fit: &Fit, corner: DVec2) -> Self {
         Self {
             folder,
+            light: "room.bin",
             size,
             lights,
             scale: fit.scale,
             origin: fit.origin - corner,
         }
+    }
+
+    /// Reads the light from another file of the folder.
+    pub fn with_light(mut self, file: &'static str) -> Self {
+        self.light = file;
+        self
     }
 
     /// Calls `write` with each layer, already scaled to `area` of the screen. Unpacks one at a time,
@@ -60,7 +68,8 @@ impl Pictures {
         stop: &AtomicBool,
         mut write: impl FnMut(u32, Vec<u32>),
     ) -> Result<Brightness, Error> {
-        let path = self.folder.join("room.bin");
+        let name = self.light;
+        let path = self.folder.join(name);
         let file = File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         let mut left = file.metadata()?.len();
         let mut file = BufReader::new(file);
@@ -69,13 +78,13 @@ impl Pictures {
         let size = (read_u32(&mut file)?, read_u32(&mut file)?);
         let count = read_u32(&mut file)?;
         if &magic != b"RNOUT2\0\0" || size != self.size {
-            return Err("room.bin does not match scene.json".into());
+            return Err(format!("{name} does not match scene.json").into());
         }
         if !(1..=LARGEST_SIDE).contains(&size.0) || !(1..=LARGEST_SIDE).contains(&size.1) {
-            return Err(format!("room.bin has an impossible size: {}x{}", size.0, size.1).into());
+            return Err(format!("{name} has an impossible size: {}x{}", size.0, size.1).into());
         }
         if count as usize != self.lights || !(1..=MOST_LAYERS).contains(&self.lights) {
-            return Err(format!("room.bin has {count} layers, not {}", self.lights).into());
+            return Err(format!("{name} has {count} layers, not {}", self.lights).into());
         }
 
         let (columns, rows) = self.axes(area);
@@ -87,12 +96,12 @@ impl Pictures {
             let length = u64::from(read_u32(&mut file)?);
             left = left
                 .checked_sub(length + 4)
-                .ok_or("room.bin is too short")?;
+                .ok_or_else(|| format!("{name} is too short"))?;
             let mut packed = vec![0; length as usize];
             read_exact(&mut file, &mut packed)?;
             let picture = Rows::open(&packed)?;
             if (picture.width, picture.height) != size {
-                return Err(format!("layer {layer} in room.bin has another size").into());
+                return Err(format!("layer {layer} in {name} has another size").into());
             }
             let mut failure = None;
             let mut output = Vec::with_capacity(area.width as usize * area.height as usize);
@@ -119,7 +128,7 @@ impl Pictures {
                 |_, row| output.extend(row.iter().map(|pixel| rgb9e5::encode(*pixel))),
             );
             if let Some(error) = failure {
-                return Err(format!("layer {layer} in room.bin: {error}").into());
+                return Err(format!("layer {layer} in {name}: {error}").into());
             }
             write(layer, output);
         }

@@ -14,6 +14,8 @@ pub const STACK_BINDINGS: [u32; 2] = [
     FIRST_ART_BINDING + ARTS as u32,
     FIRST_ART_BINDING + ARTS as u32 + 1,
 ];
+/// The light on the mark of the volume knob.
+pub const KNOB_BINDING: u32 = FIRST_ART_BINDING + ARTS as u32 + 2;
 
 /// Milliseconds on the GPU.
 #[derive(Clone, Copy, Debug)]
@@ -153,6 +155,7 @@ pub fn room_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     );
     let part = picture(wgpu::TextureViewDimension::D2Array);
     entries.extend(STACK_BINDINGS.map(|i| layout_entry(i, part)));
+    entries.push(layout_entry(KNOB_BINDING, part));
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("room"),
         entries: &entries,

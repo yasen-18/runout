@@ -276,6 +276,15 @@ fn matches_reference(stage: &mut Stage, places: &[[u8; 4]]) {
         if mask[3] > 0 {
             print(ink(places[usize::from(mask[3] / 40 - 1)]), 1.0);
         }
+        if let Some(share) = on_the_mark(x, y) {
+            if (0.01..0.99).contains(&share) {
+                continue;
+            }
+            if share > 0.5 {
+                // Packed like all light, and once in each of the five layers.
+                light = rgb9e5::decode(rgb9e5::encode(synthetic::MARK_LIGHT)).map(|v| v * 5.0);
+            }
+        }
         let away = (DVec2::new(f64::from(x) + 0.5, f64::from(y) + 0.5) - bulb).as_vec2() / radius;
         let d = away.length_squared();
         let glow = 0.35 * (-d / 1.8).exp() + 0.085 * (-d / 10.0).exp() + 0.018 * (-d / 70.0).exp();
@@ -288,6 +297,97 @@ fn matches_reference(stage: &mut Stage, places: &[[u8; 4]]) {
     }
     // Rounding and dither make up one step; the rest is the precision of the GPU's filtering.
     assert!(worst < 2.0, "off by {worst} display steps");
+}
+
+/// How much of a pixel the mark of the knob fills while it points up, as the shader works it out.
+fn on_the_mark(x: u32, y: u32) -> Option<f64> {
+    let [left, top, right, bottom] = synthetic::KNOB;
+    let (width, height) = ((right - left) * 160.0, (bottom - top) * 96.0);
+    let across = (f64::from(x) + 0.5 - left * 160.0) / width * 2.0 - 1.0;
+    let down = (f64::from(y) + 0.5 - top * 96.0) / height * 2.0 - 1.0;
+    let inside = (0.085 - across.abs()).min(down + 0.86).min(-0.22 - down);
+    let pixel = 2.0 / width.min(height);
+    (across.hypot(down) < 1.2).then(|| (inside / pixel + 0.5).clamp(0.0, 1.0))
+}
+
+#[test]
+fn the_mark_of_the_knob_follows_the_volume() {
+    let screen = (synthetic::SIZE.0 * 8, synthetic::SIZE.1 * 8);
+    let state = State {
+        volume: 0.0,
+        ..State::default()
+    };
+    let mut stage = Stage::new("knob", screen, state);
+    // Brightness at some angle on the knob, clockwise from the top, where the mark would be.
+    let brightness = |stage: &Stage, degrees: f64| {
+        let picture = stage.screen.read().expect("read back");
+        let [left, top, right, bottom] = synthetic::KNOB;
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let u = (left + right) / 2.0 + (right - left) / 2.0 * 0.55 * sin;
+        let v = (top + bottom) / 2.0 - (bottom - top) / 2.0 * 0.55 * cos;
+        let (x, y) = (u * f64::from(screen.0), v * f64::from(screen.1));
+        let at = (y as usize * screen.0 as usize + x as usize) * 4;
+        u32::from(picture[at]) + u32::from(picture[at + 1]) + u32::from(picture[at + 2])
+    };
+    let angles = [-135.0, 0.0, 67.5, 135.0];
+    let mut seconds = 0.0;
+    for (volume, marked) in [(0.0, -135.0), (0.5, 0.0), (0.75, 67.5), (1.0, 135.0)] {
+        stage.handle.update(|state| state.volume = volume);
+        seconds = stage.rest(seconds);
+        let on = brightness(&stage, marked);
+        for other in angles.into_iter().filter(|angle| *angle != marked) {
+            let off = brightness(&stage, other);
+            assert!(
+                on > off + 60,
+                "{volume}: {on} at {marked}, {off} at {other}"
+            );
+        }
+    }
+    // The pointer lights it up, and only it.
+    let before = stage.screen.read().expect("read back");
+    let dark = brightness(&stage, 0.0);
+    stage.handle.update(|state| state.knob_lit = true);
+    stage.rest(seconds);
+    assert!(brightness(&stage, 0.0) > dark);
+    let after = stage.screen.read().expect("read back");
+    let changed = before.iter().zip(&after).filter(|(a, b)| a != b).count() / 4;
+    assert!(changed < 128 * 154, "{changed} pixels changed");
+}
+
+#[test]
+fn the_lamp_can_be_switched_off_and_on() {
+    let mut stage = Stage::new("lamp", synthetic::SIZE, State::default());
+    let mut sum = |on: bool, seconds: f64| {
+        stage.handle.update(|state| state.lamp_on = on);
+        let seconds = stage.rest(seconds);
+        let picture = stage.screen.read().expect("read back");
+        (picture.iter().map(|v| u64::from(*v)).sum::<u64>(), seconds)
+    };
+    let (lit, seconds) = sum(true, 0.0);
+    let (dark, seconds) = sum(false, seconds + 1.0);
+    let (again, _) = sum(true, seconds + 1.0);
+    assert!(dark < lit);
+    assert_eq!(lit, again);
+}
+
+#[test]
+fn a_scene_says_what_can_be_touched_for_as_long_as_it_lives() {
+    use crate::touch::{Screens, Thing};
+    use runout_desktop::geometry::Rect;
+    let folder = synthetic::folder("touchable");
+    let screen = Offscreen::new(synthetic::SIZE).expect("GPU");
+    let screens = Screens::default();
+    let scene = RoomScene::new(folder.assets().to_path_buf(), Handle::default());
+    // A monitor to the left of the main one.
+    let mut scene = scene.touchable(&screens, Rect::new(-160, 0, 0, 96));
+    assert!(screens.find(-88, 80).is_none());
+    scene.prepare(&screen.target()).expect("prepare");
+    let drawn = scene.draw(&screen.target(), &screen.view(), Instant::now());
+    drawn.expect("draw");
+    let (map, (x, y)) = screens.find(-88, 80).expect("a monitor");
+    assert_eq!(map.at(x, y, 0), Some(Thing::Knob));
+    drop(scene);
+    assert!(screens.find(-88, 80).is_none());
 }
 
 #[test]

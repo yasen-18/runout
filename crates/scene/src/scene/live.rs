@@ -9,19 +9,23 @@ use runout_desktop::scene::Target;
 
 use super::covers::{Covers, mipped, write_levels};
 use super::gpu::{
-    ARTS, FIRST_ART_BINDING, Pipelines, STACK_BINDINGS, Timer, array_view, begin, extent,
-    room_layout, sampler_entry, texture, uniform_matrix, view_entry, write_layer,
+    ARTS, FIRST_ART_BINDING, KNOB_BINDING, Pipelines, STACK_BINDINGS, Timer, array_view, begin,
+    extent, room_layout, sampler_entry, texture, uniform_matrix, view_entry, write_layer,
 };
 use super::stack::Stack;
 use crate::Error;
 use crate::geometry::{Area, Fit, Quad, longest_edge, quad_to_square};
 use crate::layout::{Placed, place_text};
 use crate::loader::Piece;
-use crate::motion::{Art, Changes, Drift, Fade, Motion, RECENT, Words};
+use crate::motion::{Art, Changes, Drift, Fade, Lighting, Motion, RECENT, Words};
 use crate::pictures::MOST_LAYERS;
 use crate::room::Room;
 use crate::state::{Look, SceneKind};
 use crate::text::{Style, Writer, with_edge};
+use crate::touch::Map;
+
+/// How far the volume knob turns from its middle to either end.
+const KNOB_DEGREES: f32 = 135.0;
 
 /// Cover, label, picture and the recent covers.
 const PLANES: usize = 3 + RECENT;
@@ -40,6 +44,9 @@ struct Uniforms {
     stand: [f32; 4],
     ink: [f32; 4],
     frame: [f32; 4],
+    knob: [[f32; 4]; 3],
+    knob_area: [f32; 4],
+    knob_turn: [f32; 4],
 }
 
 /// What all rooms on one device share.
@@ -97,6 +104,7 @@ pub struct LiveRoom {
     pub look: Look,
     pub fit: Fit,
     drift: Drift,
+    has_bulb: bool,
     uniforms: Uniforms,
     uniform_buffer: wgpu::Buffer,
     layers: wgpu::Texture,
@@ -111,6 +119,10 @@ pub struct LiveRoom {
     /// How far the stack has faded to its new state.
     new_stack: f64,
     pub stack: Stack,
+    knob: wgpu::Texture,
+    knob_area: Option<Area>,
+    /// What can be clicked or turned.
+    pub touch: Map,
 
     style: Style,
     words: [Words; 2],
@@ -136,7 +148,7 @@ impl LiveRoom {
         look: Look,
         room: &Arc<Room>,
         fit: &Fit,
-        light_clock: f64,
+        lighting: Lighting,
     ) -> Result<Self, Error> {
         let Target {
             device,
@@ -245,6 +257,24 @@ impl LiveRoom {
                 *plane = uniform_matrix(&matrix);
             }
         }
+        let knob = on_screen(room.knob).and_then(|quad| quad_to_square(&quad));
+        let knob_area = room
+            .knob_pictures(fit, size)
+            .filter(|_| knob.is_some())
+            .map(|(_, area)| area);
+        let (knob_width, knob_height) = knob_area.map_or((1, 1), |area| (area.width, area.height));
+        let knob_light = texture(
+            device,
+            "light on the knob",
+            (knob_width, knob_height, room.lights.len() as u32),
+            wgpu::TextureDimension::D2,
+            wgpu::TextureFormat::Rgb9e5Ufloat,
+        );
+        let rectangle = |area: Option<&Area>| {
+            area.map_or([0.0; 4], |area| {
+                [area.x, area.y, area.width, area.height].map(|value| value as f32)
+            })
+        };
         let stack = Stack::new(target, room.clone(), *fit, look.background);
         // The files soften an edge over two of their pixels, and scaling over one more on screen.
         let soft_edge = (2.0 * fit.scale).ceil() + 1.0;
@@ -254,7 +284,7 @@ impl LiveRoom {
                 let centre = fit.place(bulb.centre);
                 let radius = bulb.radius * f64::from(room.size.1) * fit.scale;
                 let radius = radius.max(1.0) as f32;
-                [centre.x as f32, centre.y as f32, radius, 1.0]
+                [centre.x as f32, centre.y as f32, radius, lighting.lamp]
             }),
             tone: [
                 room.exposure.exp2() as f32,
@@ -265,9 +295,9 @@ impl LiveRoom {
             turn: [1.0, 0.0, room.lights.len() as f32, soft_edge as f32],
             text: [text_x, text_y, style.width, style.height].map(|value| value as f32),
             planes,
-            stack: stack.area.as_ref().map_or([0.0; 4], |area| {
-                [area.x, area.y, area.width, area.height].map(|value| value as f32)
-            }),
+            stack: rectangle(stack.area.as_ref()),
+            knob: knob.as_ref().map_or([[0.0; 4]; 3], uniform_matrix),
+            knob_area: rectangle(knob_area.as_ref()),
             stand: {
                 let [red, green, blue] = room.stand_light.unwrap_or([1.0; 3]);
                 let cut_out = if look.background { 0.0 } else { 1.0 };
@@ -287,8 +317,10 @@ impl LiveRoom {
             .map(longest_edge)
             .fold(0.0, f64::max);
 
+        let touch = Map::new(room, &look, fit);
         Ok(Self {
-            drift: Drift::new(&room.lights, light_clock),
+            drift: Drift::new(&room.lights, lighting),
+            has_bulb: room.bulb.is_some(),
             look,
             fit: *fit,
             uniforms,
@@ -303,6 +335,9 @@ impl LiveRoom {
             bindings: None,
             new_stack: 0.0,
             stack,
+            knob: knob_light,
+            knob_area,
+            touch,
             style,
             words: Default::default(),
             words_texture,
@@ -331,6 +366,13 @@ impl LiveRoom {
             Piece::Light(layer, pixels) => {
                 let bytes = bytemuck::cast_slice(pixels);
                 write_layer(queue, &self.layers, *layer, target.size, bytes);
+            }
+            Piece::Knob(layer, pixels) => {
+                if let Some(area) = &self.knob_area {
+                    let bytes = bytemuck::cast_slice(pixels);
+                    let size = (area.width, area.height);
+                    write_layer(queue, &self.knob, *layer, size, bytes);
+                }
             }
             Piece::Areas(pixels) => write_layer(queue, &self.masks, 0, target.size, pixels),
             Piece::Cutout(pixels) => write_layer(queue, &self.masks, 1, target.size, pixels),
@@ -440,6 +482,8 @@ impl LiveRoom {
         let numbered = (FIRST_ART_BINDING..).zip(arts);
         let numbered = numbered.chain(STACK_BINDINGS.into_iter().zip(stack));
         entries.extend(numbered.map(|(i, view)| view_entry(i, view)));
+        let knob = array_view(&self.knob);
+        entries.push(view_entry(KNOB_BINDING, &knob));
         target.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("room"),
             layout: &kit.layout,
@@ -458,18 +502,21 @@ impl LiveRoom {
         (motion, changes, now): (&Motion, Changes, Instant),
         fading_in: bool,
     ) -> Result<Option<f64>, Error> {
-        let light = self.drift.refresh(motion.light_clock(), now);
+        let light = self.drift.refresh(motion.lighting(), now);
         let words = self.update_words(target, &kit.writer, motion, now)?;
         for (weight, new) in self.uniforms.weights.iter_mut().zip(self.drift.weights()) {
             *weight = *new;
         }
-        if self.uniforms.bulb[3] > 0.0 {
+        if self.has_bulb {
             self.uniforms.bulb[3] = self.drift.lamp();
         }
         self.new_stack = f64::from(motion.stack.amount(now));
         let angle = motion.turn.angle();
         self.uniforms.turn[0] = angle.cos() as f32;
         self.uniforms.turn[1] = angle.sin() as f32;
+        let (volume, shine) = motion.knob();
+        let angle = ((2.0 * volume - 1.0) * KNOB_DEGREES).to_radians();
+        self.uniforms.knob_turn = [angle.cos(), angle.sin(), shine, 0.0];
         let [cover, stack, text, _] = &mut self.uniforms.fade;
         (*cover, *stack, *text) = (motion.cover.amount(now), self.new_stack as f32, words);
         target
@@ -484,6 +531,7 @@ impl LiveRoom {
                 (changes.cover, self.cover_area),
                 (changes.stack, self.stack.area),
                 (changes.words, self.text_area),
+                (changes.knob, self.knob_area),
                 (fading_in, self.label_area),
             ] {
                 parts.extend(area.filter(|_| changed));

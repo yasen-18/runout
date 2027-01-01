@@ -27,6 +27,8 @@ const LONGEST_PHOTO_SIDE: f64 = 1024.0;
 pub enum Piece {
     Room(Arc<Room>, Fit),
     Light(u32, Vec<u32>),
+    /// Only for the area of the volume knob: the light on its mark.
+    Knob(u32, Vec<u32>),
     /// As `Pictures::areas` gives them, with how much is one of the things in alpha.
     Areas(Vec<u8>),
     Cutout(Vec<u8>),
@@ -202,6 +204,11 @@ impl Order {
             let size = DVec2::new(top_left.distance(top_right), top_left.distance(bottom_left));
             let (size, levels) = self.picture(size);
             desk.send(Piece::Picture(size, levels));
+        }
+        if let Some((pictures, area)) = room.knob_pictures(&fit, screen) {
+            pictures.read_lights(&area, &desk.stop, |layer, pixels| {
+                desk.send(Piece::Knob(layer, pixels));
+            })?;
         }
         let pictures = room.pictures(&fit);
         let whole = Area::full(screen);

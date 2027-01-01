@@ -24,6 +24,12 @@ struct Room {
     ink: vec4f,
     // Left, top, right and bottom of the frame on the wall in pixels.
     frame: vec4f,
+    // From pixels to 0..1 on the top of the volume knob.
+    knob: mat3x3f,
+    // Left, top, width and height in pixels of the part around it.
+    knob_area: vec4f,
+    // Cosine and sine of its angle, clockwise from the top, and how much it is lit up.
+    knob_turn: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> room: Room;
@@ -50,6 +56,9 @@ struct Room {
 // Only that part of the screen. Layer 0: what `sleeves` in pictures.rs gives, and alpha as in
 // `masks`. Layer 1: as in `masks`.
 @group(0) @binding(15) var stack_masks: texture_2d_array<f32>;
+
+// The same lights, but with the top of the knob covered in the paint of its mark. Only the part around it.
+@group(0) @binding(16) var knob_layers: texture_2d_array<f32>;
 
 // One triangle that covers the screen; the scissor rectangle cuts it down.
 @vertex
@@ -121,6 +130,28 @@ fn all_lights(from_: texture_2d_array<f32>, pixel: vec2i) -> vec3f {
         light += textureLoad(from_, pixel, i, 0).rgb * room.weights[i / 4u][i % 4u];
     }
     return light;
+}
+
+// The mark on the knob and its shine, over the light that is there without them.
+fn knob(position: vec2f, light: vec3f) -> vec3f {
+    let pixel = vec2i(position) - vec2i(room.knob_area.xy);
+    if any(pixel < vec2i(0)) || any(pixel >= vec2i(room.knob_area.zw)) {
+        return light;
+    }
+    let p = room.knob * vec3f(position, 1.0);
+    // -1 to 1 across the top of the knob.
+    let at = p.xy / p.z * 2.0 - 1.0;
+    let distance = length(at);
+    let size = 2.0 * max(length(room.knob[0].xy), length(room.knob[1].xy)) / p.z;
+    let share = saturate((1.0 - distance) / size + 0.5);
+    if share == 0.0 {
+        return light;
+    }
+    let turn = room.knob_turn;
+    let along = vec2f(at.x * turn.x + at.y * turn.y, at.y * turn.x - at.x * turn.y);
+    let inside = min(0.085 - abs(along.x), min(along.y + 0.86, -0.22 - along.y));
+    let mark = saturate(inside / size + 0.5);
+    return mix(light, all_lights(knob_layers, pixel), mark) * (1.0 + 0.45 * turn.z * share);
 }
 
 fn in_stack(pixel: vec2i) -> bool {
@@ -223,6 +254,7 @@ fn shade(position: vec2f, mask: vec4f) -> vec4f {
             packed = vec4f(packed.r, packed.gb / max(packed.g + packed.b, 1e-3), 0.0);
         }
     }
+    light = knob(position, light);
     light *= sleeves(packed, position);
     // The picture areas are white in the room, so the colour there is light times art.
     if on_stand > 0.0 {

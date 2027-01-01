@@ -1,0 +1,218 @@
+//! Which things on the screen can be clicked or turned, for whoever watches the mouse.
+
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use glam::DVec2;
+
+use crate::geometry::Fit;
+use crate::room::Room;
+use crate::state::{Framing, Look};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Thing {
+    Knob,
+    Start,
+    Record,
+    Cover,
+    /// The sleeve on this place of the stack, 0 being the lowest.
+    Sleeve(usize),
+    Lamp,
+}
+
+/// The names that scene.json uses, the nearest to the eye first.
+const NAMES: [(&str, Thing); 4] = [
+    ("knob", Thing::Knob),
+    ("start", Thing::Start),
+    ("record", Thing::Record),
+    ("lamp", Thing::Lamp),
+];
+
+/// The things on one monitor, in pixels from its top left corner.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Map {
+    things: Vec<(Thing, Vec<DVec2>)>,
+    /// Middle of the top of the knob, and half its width and height.
+    knob: Option<(DVec2, DVec2)>,
+}
+
+impl Map {
+    pub(crate) fn new(room: &Room, look: &Look, fit: &Fit) -> Self {
+        let is_there = |thing: Thing| {
+            let without_light = thing == Thing::Lamp && !room.lights.iter().any(|l| l == "lamp");
+            !without_light && (look.background || stays(thing, look.framing))
+        };
+        let named = NAMES.iter().filter_map(|(name, thing)| {
+            let (_, outline) = room.touch.iter().find(|(known, _)| known == name)?;
+            Some((*thing, outline.clone()))
+        });
+        let cover = room.cover.map(|quad| (Thing::Cover, quad.to_vec()));
+        // The topmost is asked first.
+        let sleeves = room.recent.iter().enumerate().rev();
+        let sleeves =
+            sleeves.filter_map(|(i, quad)| quad.map(|quad| (Thing::Sleeve(i), quad.to_vec())));
+        let place = |outline: Vec<DVec2>| outline.into_iter().map(|at| fit.place(at)).collect();
+        Self {
+            things: named
+                .chain(cover)
+                .chain(sleeves)
+                .filter(|(thing, _)| is_there(*thing))
+                .map(|(thing, outline)| (thing, place(outline)))
+                .collect(),
+            knob: room.knob.map(|quad| {
+                let corners = fit.place_quad(&quad);
+                let low = corners.iter().fold(DVec2::INFINITY, |a, b| a.min(*b));
+                let high = corners.iter().fold(DVec2::NEG_INFINITY, |a, b| a.max(*b));
+                ((low + high) / 2.0, (high - low) / 2.0)
+            }),
+        }
+    }
+
+    /// What is at this place while `records` lie in the stack.
+    pub fn at(&self, x: f64, y: f64, records: usize) -> Option<Thing> {
+        let at = DVec2::new(x, y);
+        let is_there = |thing: Thing| !matches!(thing, Thing::Sleeve(place) if place >= records);
+        let mut things = self.things.iter();
+        let found = things.find(|(thing, outline)| is_there(*thing) && is_inside(at, outline))?;
+        Some(found.0)
+    }
+
+    /// Where a place lies around the knob, in degrees clockwise from the top. `None` too near to its
+    /// middle to tell.
+    pub fn around_knob(&self, x: f64, y: f64) -> Option<f64> {
+        let (middle, half) = self.knob?;
+        let offset = (DVec2::new(x, y) - middle) / half;
+        (offset.length() > 0.3).then(|| offset.x.atan2(-offset.y).to_degrees())
+    }
+}
+
+/// Whether a thing is still there when the background is left out.
+fn stays(thing: Thing, framing: Framing) -> bool {
+    match (framing, thing) {
+        (Framing::Wide, _) | (_, Thing::Knob | Thing::Start | Thing::Record) => true,
+        (Framing::Mid, thing) => !matches!(thing, Thing::Sleeve(_)),
+        (Framing::Close, _) => false,
+    }
+}
+
+/// Counts how often a line to the right crosses the outline.
+fn is_inside(at: DVec2, outline: &[DVec2]) -> bool {
+    let next = outline.iter().cycle().skip(1);
+    let crossings = outline.iter().zip(next).filter(|(a, b)| {
+        (a.y > at.y) != (b.y > at.y) && at.x < a.x + (at.y - a.y) / (b.y - a.y) * (b.x - a.x)
+    });
+    crossings.count() % 2 == 1
+}
+
+pub(crate) type Shown = Mutex<Option<(Place, Map)>>;
+
+/// Left, top, right and bottom of a monitor on the virtual screen.
+type Place = [i32; 4];
+
+/// What all monitors show. Each scene keeps its own part up to date, and that ends with it.
+#[derive(Clone, Default)]
+pub struct Screens(Arc<Mutex<Vec<Weak<Shown>>>>);
+
+impl Screens {
+    pub(crate) fn join(&self) -> Arc<Shown> {
+        let own = Arc::new(Shown::default());
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|screen| screen.strong_count() > 0);
+        all.push(Arc::downgrade(&own));
+        own
+    }
+
+    /// The map of the monitor with this point of the virtual screen, and the point on that map.
+    pub fn find(&self, x: i32, y: i32) -> Option<(Map, (f64, f64))> {
+        let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.iter().filter_map(Weak::upgrade).find_map(|screen| {
+            let shown = screen.lock().unwrap_or_else(PoisonError::into_inner);
+            let ([left, top, right, bottom], map) = shown.as_ref()?;
+            let is_here = (*left..*right).contains(&x) && (*top..*bottom).contains(&y);
+            is_here.then(|| (map.clone(), (f64::from(x - left), f64::from(y - top))))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::SceneKind;
+    use crate::synthetic;
+
+    const SCREEN: (u32, u32) = (1600, 960);
+
+    fn map(name: &str, look: &Look) -> Map {
+        let folder = synthetic::folder(name);
+        let room = Room::open(folder.path()).expect("room");
+        Map::new(&room, look, &Fit::cover(room.size, SCREEN))
+    }
+
+    fn middle([left, top, right, bottom]: [f64; 4]) -> (f64, f64) {
+        let (width, height) = (f64::from(SCREEN.0), f64::from(SCREEN.1));
+        ((left + right) / 2.0 * width, (top + bottom) / 2.0 * height)
+    }
+
+    #[test]
+    fn things_are_found_where_they_are_drawn() {
+        let map = map("touch", &Look::default());
+        let at = |area, records| {
+            let (x, y) = middle(area);
+            map.at(x, y, records)
+        };
+        assert_eq!(at(synthetic::KNOB, 0), Some(Thing::Knob));
+        assert_eq!(at(synthetic::COVER, 0), Some(Thing::Cover));
+        assert_eq!(at(synthetic::LABEL, 0), Some(Thing::Record));
+        assert_eq!(at(synthetic::recent(4), 5), Some(Thing::Sleeve(4)));
+        assert_eq!(at(synthetic::recent(4), 2), Some(Thing::Sleeve(1)));
+        assert_eq!(at(synthetic::recent(4), 0), None);
+        assert_eq!(map.at(1.0, 1.0, 5), None);
+        assert_eq!(map.at(-500.0, 1e6, 5), None);
+    }
+
+    #[test]
+    fn only_what_is_on_screen_can_be_touched() {
+        let (x, y) = middle(synthetic::COVER);
+        let has_cover = |name: &str, framing| {
+            let look = Look {
+                background: false,
+                framing,
+                ..Look::default()
+            };
+            map(name, &look).at(x, y, 0).is_some()
+        };
+        assert!(has_cover("touch-wide", Framing::Wide));
+        assert!(has_cover("touch-mid", Framing::Mid));
+        assert!(!has_cover("touch-close", Framing::Close));
+        let deck = Look {
+            scene: SceneKind::Turntable,
+            ..Look::default()
+        };
+        assert!(map("touch-deck", &deck).at(x, y, 0).is_some());
+    }
+
+    #[test]
+    fn angles_around_the_knob_go_clockwise_from_the_top() {
+        let map = map("touch-angle", &Look::default());
+        let (x, y) = middle(synthetic::KNOB);
+        assert_eq!(map.around_knob(x, y), None);
+        for (dx, dy, angle) in [(0.0, -1.0, 0.0), (1.0, 0.0, 90.0), (-1.0, 0.0, -90.0)] {
+            let got = map.around_knob(x + 500.0 * dx, y + 500.0 * dy);
+            assert!((got.expect("far enough") - angle).abs() < 1e-6, "{dx} {dy}");
+        }
+    }
+
+    #[test]
+    fn a_screen_is_forgotten_with_its_scene() {
+        let screens = Screens::default();
+        let own = screens.join();
+        assert!(screens.find(-10, 10).is_none());
+        *own.lock().expect("own") = Some(([-100, 0, 0, 50], Map::default()));
+        assert_eq!(
+            screens.find(-10, 10).map(|found| found.1),
+            Some((90.0, 10.0))
+        );
+        assert!(screens.find(0, 10).is_none());
+        drop(own);
+        assert!(screens.find(-10, 10).is_none());
+    }
+}

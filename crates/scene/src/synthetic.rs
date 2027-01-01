@@ -15,6 +15,9 @@ const TONE_RANGE: (f32, f32) = (-12.0, 5.0);
 pub const COVER: [f64; 4] = [0.05, 0.2, 0.35, 0.7];
 pub const LABEL: [f64; 4] = [0.4, 0.4, 0.6, 0.7];
 pub const PICTURE: [f64; 4] = [0.4, -0.2, 0.6, 0.2];
+/// Its area is exactly this, so the mark has light of its own.
+pub const KNOB: [f64; 4] = [0.4, 0.75, 0.5, 0.95];
+pub const KNOB_AREA: [u32; 4] = [64, 72, 16, 20];
 pub fn recent(index: usize) -> [f64; 4] {
     let shift = index as f64 * 0.02;
     [0.7 + shift, 0.5 + shift, 0.85 + shift, 0.75 + shift]
@@ -189,6 +192,28 @@ fn write_pictures(folder: &Path, [left, top, width, height]: [u32; 4], count: us
     std::fs::write(folder.join("room.bin"), room).expect("room.bin");
 }
 
+/// The light on the knob's mark: the same everywhere, and much brighter than anything else.
+pub const MARK_LIGHT: [f32; 3] = [0.1, 0.1, 0.1];
+
+fn write_knob(folder: &Path) {
+    let [_, _, width, height] = KNOB_AREA;
+    let mut file = b"RNOUT2\0\0".to_vec();
+    for value in [width, height, LIGHTS.len() as u32] {
+        file.extend(value.to_le_bytes());
+    }
+    let pixels = rgb9e5::encode(MARK_LIGHT).to_le_bytes();
+    let [r, g, b, a] = pixels;
+    let path = folder.join("layer.png");
+    let pixels = [b, g, r, a].repeat((width * height) as usize);
+    save_png(&path, (width, height), &pixels).expect("knob");
+    let png = std::fs::read(&path).expect("knob");
+    for _ in LIGHTS {
+        file.extend((png.len() as u32).to_le_bytes());
+        file.extend(&png);
+    }
+    std::fs::write(folder.join("knob.bin"), file).expect("knob.bin");
+}
+
 /// Writes the room to a new folder that disappears with the returned value.
 pub fn folder(name: &str) -> Folder {
     let path = std::env::temp_dir().join(format!("runout-scene-{}-{name}", std::process::id()));
@@ -203,20 +228,24 @@ pub fn folder(name: &str) -> Folder {
 
     write("tone.bin", &tone_file());
     write_pictures(&folder.room, [0, 0, SIZE.0, SIZE.1], 5);
+    write_knob(&folder.room);
 
     let mut quads = vec![
         format!("\"cover\":{}", corners(COVER)),
         format!("\"label\":{}", corners(LABEL)),
         format!("\"picture\":{}", corners(PICTURE)),
+        format!("\"knob\":{}", corners(KNOB)),
     ];
     quads.extend((0..5).map(|i| format!("\"recent{i}\":{}", corners(recent(i)))));
     let json = format!(
         "{{\"size\":[{},{}],\"layers\":[\"{}\"],\"exposure\":{EXPOSURE},\"quads\":{{{}}},\
-         \"bulb\":{{\"centre\":[0.85,0.3],\"radius\":0.04}}}}",
+         \"knob_area\":{KNOB_AREA:?},\"touch\":{{\"knob\":{},\"record\":{}}},\"bulb\":{{\"centre\":[0.85,0.3],\"radius\":0.04}}}}",
         SIZE.0,
         SIZE.1,
         LIGHTS.join("\",\""),
-        quads.join(",")
+        quads.join(","),
+        corners(KNOB),
+        corners(LABEL)
     );
     write("scene.json", json.as_bytes());
     folder

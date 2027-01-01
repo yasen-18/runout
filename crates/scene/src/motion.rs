@@ -18,6 +18,11 @@ const LONGEST_STEP: f64 = 0.25;
 
 /// Light drift is redrawn at most this often.
 const LIGHT_INTERVAL: Duration = Duration::from_millis(83);
+/// About how long the knob, its shine and the lamp take to get most of the way.
+const KNOB_SECONDS: f32 = 0.045;
+const SHINE_SECONDS: f32 = 0.08;
+const LAMP_SECONDS: f32 = 0.11;
+
 /// Smaller changes of a light than this do not move any pixel by a whole display step.
 const VISIBLE_LIGHT_CHANGE: f32 = 0.002;
 
@@ -96,21 +101,32 @@ pub fn light_weight(name: &str, seconds: f64) -> f32 {
     (1.0 + change) as f32
 }
 
+/// What the strength of the lights depends on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lighting {
+    /// In seconds.
+    pub clock: f64,
+    /// 0 is off, 1 is on.
+    pub lamp: f32,
+}
+
 /// How strong each light of one room is now.
 pub struct Drift {
     lights: Vec<String>,
     shown: Vec<f32>,
+    lamp: f32,
     shown_at: Option<Instant>,
 }
 
 impl Drift {
-    pub fn new(lights: &[String], light_clock: f64) -> Self {
+    pub fn new(lights: &[String], lighting: Lighting) -> Self {
         let mut drift = Self {
             lights: lights.to_vec(),
             shown: Vec::new(),
+            lamp: lighting.lamp,
             shown_at: None,
         };
-        drift.shown = drift.weights_at(light_clock);
+        drift.shown = drift.weights_at(lighting);
         drift
     }
 
@@ -126,30 +142,34 @@ impl Drift {
     }
 
     /// True if the picture has to be drawn with new weights.
-    pub fn refresh(&mut self, light_clock: f64, now: Instant) -> bool {
+    pub fn refresh(&mut self, lighting: Lighting, now: Instant) -> bool {
+        // Switching the lamp has to look smooth.
+        let switching = lighting.lamp != self.lamp;
+        self.lamp = lighting.lamp;
         let too_soon = self
             .shown_at
             .is_some_and(|shown| now.saturating_duration_since(shown) < LIGHT_INTERVAL);
-        if too_soon {
+        if too_soon && !switching {
             return false;
         }
-        let weights = self.weights_at(light_clock);
+        let weights = self.weights_at(lighting);
         let visible = weights
             .iter()
             .zip(&self.shown)
             .any(|(new, shown)| (new - shown).abs() >= VISIBLE_LIGHT_CHANGE);
-        if visible {
+        if visible || switching {
             self.shown = weights;
             self.shown_at = Some(now);
         }
-        visible
+        visible || switching
     }
 
-    fn weights_at(&self, light_clock: f64) -> Vec<f32> {
-        self.lights
-            .iter()
-            .map(|name| light_weight(name, light_clock))
-            .collect()
+    fn weights_at(&self, lighting: Lighting) -> Vec<f32> {
+        let weight = |name: &String| {
+            let share = if name == "lamp" { lighting.lamp } else { 1.0 };
+            light_weight(name, lighting.clock) * share
+        };
+        self.lights.iter().map(weight).collect()
     }
 }
 
@@ -210,6 +230,37 @@ impl<T: Clone + PartialEq> Fade<T> {
     }
 }
 
+/// A number that runs after its goal, quickly at first. The goal may move at any time.
+#[derive(Clone, Copy, Debug)]
+struct Glide {
+    shown: f32,
+    goal: f32,
+}
+
+impl Glide {
+    /// Closer than this, nobody sees the rest.
+    const CLOSE: f32 = 0.002;
+
+    fn new(goal: f32) -> Self {
+        Self { shown: goal, goal }
+    }
+
+    /// True if it looks different now.
+    fn follow(&mut self, goal: f32, elapsed: f64, seconds: f32) -> bool {
+        let before = self.shown;
+        self.goal = goal;
+        self.shown += (goal - self.shown) * (1.0 - (-elapsed as f32 / seconds).exp());
+        if (goal - self.shown).abs() < Self::CLOSE {
+            self.shown = goal;
+        }
+        self.shown != before
+    }
+
+    fn is_moving(&self) -> bool {
+        self.shown != self.goal
+    }
+}
+
 /// A picture or plain paper, equal only if it is the same `Arc`.
 #[derive(Clone, Debug, Default)]
 pub struct Art(pub Option<Arc<Picture>>);
@@ -242,6 +293,7 @@ pub struct Changes {
     pub cover: bool,
     pub stack: bool,
     pub words: bool,
+    pub knob: bool,
     /// Something still moves, so the next frame is needed too.
     pub moving: bool,
     /// The stack should change, but not before its pictures are there.
@@ -254,6 +306,9 @@ pub struct Motion {
     pub stack: Fade<Vec<Art>>,
     pub words: Fade<Words>,
     pub lyrics: Fade<Option<Arc<Verse>>>,
+    knob: Glide,
+    shine: Glide,
+    lamp: Glide,
     /// Runs only while the light drifts, so freezing it never makes it jump.
     light_clock: f64,
     /// Time of the last frame. `None` after a rest, which may have lasted any time.
@@ -269,14 +324,24 @@ impl Motion {
             stack: Fade::new(stack(&state.recent)),
             words: Fade::new(words(state)),
             lyrics: Fade::new(state.lyrics.clone()),
+            knob: Glide::new(state.volume),
+            shine: Glide::new(share(state.knob_lit)),
+            lamp: Glide::new(share(state.lamp_on)),
             light_clock: 0.0,
             last: None,
         }
     }
 
-    /// Seconds, for `Drift`.
-    pub fn light_clock(&self) -> f64 {
-        self.light_clock
+    pub fn lighting(&self) -> Lighting {
+        Lighting {
+            clock: self.light_clock,
+            lamp: self.lamp.shown,
+        }
+    }
+
+    /// How far the volume knob is turned up, and how much it is lit up.
+    pub fn knob(&self) -> (f32, f32) {
+        (self.knob.shown, self.shine.shown)
     }
 
     /// `has_stack` says whether the pictures for so many records in the stack are there.
@@ -312,21 +377,40 @@ impl Motion {
             self.light_clock += elapsed * self.turn.speed();
         }
 
+        let instantly = |seconds| if state.animate { seconds } else { 1e-6 };
+        // The first frame after a rest has no time of its own, and without animation there is no next.
+        let passed = if state.animate { elapsed } else { 1.0 };
+        let turned = self
+            .knob
+            .follow(state.volume, passed, instantly(KNOB_SECONDS));
+        let lit = share(state.knob_lit);
+        let lit = self.shine.follow(lit, passed, instantly(SHINE_SECONDS));
+        self.lamp
+            .follow(share(state.lamp_on), passed, instantly(LAMP_SECONDS));
+
         let moving = spinning
             || self.turn.speed() > 0.0
             || self.cover.is_running()
             || self.stack.is_running()
             || self.words.is_running()
-            || self.lyrics.is_running();
+            || self.lyrics.is_running()
+            || [self.knob, self.shine, self.lamp]
+                .iter()
+                .any(Glide::is_moving);
         self.last = moving.then_some(now);
         Changes {
             cover: self.cover.take_changed(),
             stack: self.stack.take_changed(),
             words: self.words.take_changed(),
+            knob: turned || lit,
             moving,
             waiting: self.stack.to != wish,
         }
     }
+}
+
+fn share(on: bool) -> f32 {
+    if on { 1.0 } else { 0.0 }
 }
 
 fn words(state: &State) -> Words {
@@ -535,7 +619,7 @@ mod tests {
         let changes = run(&mut motion, &state, start, 30.0);
         assert!(!changes.moving);
         assert_eq!(motion.turn.angle(), 0.0);
-        assert_eq!(motion.light_clock(), 0.0);
+        assert_eq!(motion.lighting().clock, 0.0);
         state.cover = Some(picture());
         assert!(motion.step(&state, after(start, 31.0), |_| true).moving);
     }
@@ -548,7 +632,7 @@ mod tests {
             ..State::default()
         };
         let mut motion = Motion::new(&state);
-        let mut drift = Drift::new(&lights(), motion.light_clock());
+        let mut drift = Drift::new(&lights(), motion.lighting());
         assert_eq!(drift.weights(), [1.0; 5]);
         motion.step(&state, start, |_| true);
         let mut redraws = 0;
@@ -556,7 +640,7 @@ mod tests {
             let now = after(start, f64::from(frame) / 60.0);
             let before = drift.weights().to_vec();
             motion.step(&state, now, |_| true);
-            let redraw = drift.refresh(motion.light_clock(), now);
+            let redraw = drift.refresh(motion.lighting(), now);
             redraws += u32::from(redraw);
             for (old, new) in before.iter().zip(drift.weights()) {
                 assert!((new - 1.0).abs() < 0.08);
@@ -571,9 +655,9 @@ mod tests {
             ..state
         };
         assert!(motion.step(&frozen, after(start, 60.1), |_| true).moving);
-        let held = motion.light_clock();
+        let held = motion.lighting().clock;
         run(&mut motion, &frozen, after(start, 60.2), 5.0);
-        assert_eq!(motion.light_clock(), held);
+        assert_eq!(motion.lighting().clock, held);
     }
 
     #[test]
@@ -590,6 +674,59 @@ mod tests {
             most = most.max(b);
         }
         assert!(most > 0.999);
+    }
+
+    #[test]
+    fn the_knob_runs_after_the_volume_and_then_rests() {
+        let start = Instant::now();
+        let mut state = State {
+            volume: 0.2,
+            ..State::default()
+        };
+        let mut motion = Motion::new(&state);
+        assert_eq!(motion.knob(), (0.2, 0.0));
+        let still = motion.step(&state, start, |_| true);
+        assert!(!still.moving && !still.knob);
+
+        state.volume = 0.9;
+        assert!(motion.step(&state, start, |_| true).moving);
+        let mut last = 0.2;
+        for frame in 1..=6 {
+            let now = after(start, f64::from(frame) / 60.0);
+            assert!(motion.step(&state, now, |_| true).knob);
+            assert!(motion.knob().0 > last && motion.knob().0 < 0.9);
+            last = motion.knob().0;
+        }
+        let rest = run(&mut motion, &state, after(start, 0.1), 0.5);
+        assert!(!rest.moving && !rest.knob);
+        assert_eq!(motion.knob().0, 0.9);
+
+        // Without animation it is there at once.
+        state.animate = false;
+        state.volume = 0.1;
+        let jump = motion.step(&state, after(start, 9.0), |_| true);
+        assert!(jump.knob && !jump.moving);
+        assert_eq!(motion.knob().0, 0.1);
+    }
+
+    #[test]
+    fn the_lamp_goes_out_smoothly_and_takes_only_its_own_light() {
+        let start = Instant::now();
+        let mut state = State::default();
+        let mut motion = Motion::new(&state);
+        let mut drift = Drift::new(&lights(), motion.lighting());
+        motion.step(&state, start, |_| true);
+        state.lamp_on = false;
+        let mut before = drift.lamp();
+        for frame in 0..=60 {
+            let now = after(start, f64::from(frame) / 60.0);
+            motion.step(&state, now, |_| true);
+            drift.refresh(motion.lighting(), now);
+            assert!(before - drift.lamp() < 0.2, "the lamp jumped");
+            before = drift.lamp();
+        }
+        assert_eq!(drift.weights(), [1.0, 0.0, 1.0, 1.0, 1.0]);
+        assert!(!drift.refresh(motion.lighting(), after(start, 9.0)));
     }
 
     #[test]

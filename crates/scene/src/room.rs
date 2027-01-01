@@ -35,6 +35,12 @@ pub struct Room {
     pub label: Option<Quad>,
     pub picture: Option<Quad>,
     pub recent: [Option<Quad>; RECENT],
+    /// The top of the volume knob.
+    pub knob: Option<Quad>,
+    /// The part of the picture, as `stack_area`, for which knob.bin holds the light on the knob's mark.
+    pub knob_area: Option<[u32; 4]>,
+    /// Outlines of things that can be clicked or turned, by name.
+    pub touch: Vec<(String, Vec<DVec2>)>,
     /// Left, top, width and height of the part, in pixels of the room's picture, that has pictures of
     /// its own for fewer records in the stack.
     pub stack_area: Option<[u32; 4]>,
@@ -100,7 +106,10 @@ impl Room {
             label: quad("label")?,
             picture: quad("picture")?,
             recent,
-            stack_area: stack_area(&json, size)?,
+            knob: quad("knob")?,
+            knob_area: area(&json, "knob_area", size)?,
+            touch: outlines(&json)?,
+            stack_area: area(&json, "stack_area", size)?,
             bulb,
             stand_light: stand_light(&json)?,
             exposure: json.GetNamedNumber(h!("exposure"))?,
@@ -127,6 +136,19 @@ impl Room {
         Pictures::new(folder, self.size, self.lights.len(), fit, DVec2::ZERO)
     }
 
+    /// The light on the knob's mark, and the part of the screen it is for.
+    pub fn knob_pictures(&self, fit: &Fit, screen: (u32, u32)) -> Option<(Pictures, Area)> {
+        let part = self.knob_area?;
+        let [x, y, width, height] = part;
+        let corner = DVec2::new(f64::from(x), f64::from(y));
+        let lights = self.lights.len();
+        let pictures = Pictures::new(self.folder.clone(), (width, height), lights, fit, corner);
+        Some((
+            pictures.with_light("knob.bin"),
+            Area::inside(part, fit, screen)?,
+        ))
+    }
+
     /// The same for the part around the stack while only `count` records lie there. `None` if the
     /// room has no such pictures.
     pub fn stack_pictures(&self, fit: &Fit, count: usize) -> Option<Pictures> {
@@ -138,23 +160,40 @@ impl Room {
     }
 }
 
-fn stack_area(json: &JsonObject, size: DVec2) -> Result<Option<[u32; 4]>, Error> {
-    let name = h!("stack_area");
-    if !json.HasKey(name)? {
+fn outlines(json: &JsonObject) -> Result<Vec<(String, Vec<DVec2>)>, Error> {
+    if !json.HasKey(h!("touch"))? {
+        return Ok(Vec::new());
+    }
+    let named = json.GetNamedObject(h!("touch"))?;
+    let mut outlines = Vec::new();
+    for entry in named.First()? {
+        let points = entry.Value()?.GetArray()?;
+        let points = (0..points.Size()?).map(|i| point(&points.GetArrayAt(i)?));
+        outlines.push((
+            entry.Key()?.to_string(),
+            points.collect::<Result<_, Error>>()?,
+        ));
+    }
+    Ok(outlines)
+}
+
+/// A part of the picture, in whole pixels.
+fn area(json: &JsonObject, name: &str, size: DVec2) -> Result<Option<[u32; 4]>, Error> {
+    if !json.HasKey(&name.into())? {
         return Ok(None);
     }
-    let values = json.GetNamedArray(name)?;
+    let values = json.GetNamedArray(&name.into())?;
     let mut area = [0; 4];
     for (i, value) in area.iter_mut().enumerate() {
         let number = values.GetNumberAt(i as u32)?;
         *value = number as u32;
         if f64::from(*value) != number {
-            return Err("stack_area is not in whole pixels".into());
+            return Err(format!("{name} is not in whole pixels").into());
         }
     }
     let [x, y, width, height] = area.map(f64::from);
     if width < 1.0 || height < 1.0 || x + width > size.x || y + height > size.y {
-        return Err("stack_area lies outside the picture".into());
+        return Err(format!("{name} lies outside the picture").into());
     }
     Ok(Some(area))
 }

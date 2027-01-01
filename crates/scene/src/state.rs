@@ -199,6 +199,12 @@ pub struct State {
     pub show_text: bool,
     pub lyrics: Option<Arc<Verse>>,
     pub lyrics_style: LyricsStyle,
+    /// How far the volume knob is turned up, 0 to 1.
+    pub volume: f32,
+    /// The pointer is on the knob, so it lights up.
+    pub knob_lit: bool,
+    /// Only for rooms with a lamp.
+    pub lamp_on: bool,
 }
 
 impl Default for State {
@@ -215,6 +221,9 @@ impl Default for State {
             show_text: true,
             lyrics: None,
             lyrics_style: LyricsStyle::default(),
+            volume: 0.5,
+            knob_lit: false,
+            lamp_on: true,
         }
     }
 }

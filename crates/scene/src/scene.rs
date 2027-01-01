@@ -7,14 +7,17 @@ mod lyrics;
 mod stack;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
+use runout_desktop::geometry::Rect;
 use runout_desktop::scene::{Next, Scene, Target};
 
 use crate::layout::place_lyrics;
 use crate::loader::{Loading, News, Piece};
-use crate::motion::{Art, Changes, Motion, RECENT, smooth};
+use crate::motion::{Art, Changes, Lighting, Motion, RECENT, smooth};
 use crate::state::{Handle, Look, State};
+use crate::touch::{Map, Screens, Shown};
 use crate::{Error, log};
 use gpu::{begin, free_upload_memory};
 use live::{Kit, LiveRoom};
@@ -33,6 +36,31 @@ pub struct RoomScene {
     motion: Option<Motion>,
     stage: Option<Stage>,
     measure: bool,
+    touch: Option<Touch>,
+}
+
+/// Tells whoever watches the mouse what is where.
+struct Touch {
+    monitor: Rect,
+    shared: Arc<Shown>,
+    told: Option<Map>,
+}
+
+impl Touch {
+    fn tell(&mut self, map: &Map) {
+        if self.told.as_ref() == Some(map) {
+            return;
+        }
+        self.told = Some(map.clone());
+        let Rect {
+            left,
+            top,
+            right,
+            bottom,
+        } = self.monitor;
+        *self.shared.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(([left, top, right, bottom], map.clone()));
+    }
 }
 
 impl RoomScene {
@@ -44,7 +72,18 @@ impl RoomScene {
             motion: None,
             stage: None,
             measure: false,
+            touch: None,
         }
+    }
+
+    /// Keeps `screens` informed about what can be clicked on this monitor.
+    pub fn touchable(mut self, screens: &Screens, monitor: Rect) -> Self {
+        self.touch = Some(Touch {
+            monitor,
+            shared: screens.join(),
+            told: None,
+        });
+        self
     }
 
     /// Time every frame on the GPU, if the device was made with `TIMESTAMP_QUERY`.
@@ -102,6 +141,9 @@ impl Scene for RoomScene {
             .follow(target, &self.assets, &state.look.simplified(), motion, now)
             .and_then(|()| stage.draw(target, view, &state, (motion, changes, now)))
             .map_err(|error| error.to_string())?;
+        if let Some(touch) = &mut self.touch {
+            touch.tell(&stage.shown.touch);
+        }
         Ok(if changes.moving {
             Next::Vsync
         } else if changes.waiting {
@@ -219,8 +261,8 @@ impl Stage {
             Change::Loading(look, loading, room) => match loading.try_next() {
                 None => Change::Loading(look, loading, room),
                 Some(news) => {
-                    let clock = motion.light_clock();
-                    match receive(target, &self.kit, &look, news, room, clock) {
+                    let lighting = motion.lighting();
+                    match receive(target, &self.kit, &look, news, room, lighting) {
                         Ok(Arrival::Partly(room)) => Change::Loading(look, loading, Some(room)),
                         Ok(Arrival::Complete(room)) => Change::Ready(room),
                         Err(error) => {
@@ -395,11 +437,11 @@ fn receive(
     look: &Look,
     news: News,
     room: Option<Box<LiveRoom>>,
-    light_clock: f64,
+    lighting: Lighting,
 ) -> Result<Arrival, Error> {
     match (news, room) {
         (News::Piece(Piece::Room(files, fit)), None) => {
-            let room = LiveRoom::new(target, kit, look.clone(), &files, &fit, light_clock)?;
+            let room = LiveRoom::new(target, kit, look.clone(), &files, &fit, lighting)?;
             Ok(Arrival::Partly(Box::new(room)))
         }
         (News::Failed(problem), _) => Err(problem.into()),
@@ -424,7 +466,7 @@ fn load_now(
     let mut room = None;
     loop {
         let news = loading.next();
-        match receive(target, kit, &look, news, room, motion.light_clock())? {
+        match receive(target, kit, &look, news, room, motion.lighting())? {
             Arrival::Partly(partly) => room = Some(partly),
             Arrival::Complete(mut room) => {
                 let counts = [motion.stack.from.len(), motion.stack.to.len()];
