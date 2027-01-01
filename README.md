@@ -70,6 +70,7 @@ Runout picks the player by itself, or you can choose one in the settings:
 
 - **Spotifast**, a desktop music player, read through its `now-playing` command. You don't need it if you use another player.
 - **Windows media**: other apps that tell Windows what they are playing. Web browsers are left out, so that videos don't take over the record. Music played in a browser tab does not show up.
+- **Spotify**
 
 It needs no account, login or API key.
 
@@ -121,7 +122,7 @@ If Inno Setup is installed for all users, its folder is `C:\Program Files (x86)\
 |---|---|
 | `crates/app` | The app itself: settings window, tray icon, covers, lyrics |
 | `crates/desktop` | The window behind the desktop icons |
-| `crates/players` | Reads Spotifast and Windows media sessions |
+| `crates/players` | Reads Spotify, Spotifast and Windows media sessions |
 | `crates/scene` | Draws the rooms, using `wgpu` on DirectX 12 |
 | `art` | Python scripts that build and render the rooms in Blender |
 | `assets` | The rendered rooms, with their [file formats](assets/FORMATS.md) |
