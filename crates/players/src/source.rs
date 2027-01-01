@@ -61,6 +61,8 @@ pub enum Command {
     PlayPause,
     Next,
     Previous,
+    /// To this far from the start of the track.
+    SeekTo(Duration),
 }
 
 #[derive(Clone, Debug)]
@@ -138,7 +140,7 @@ pub struct Players {
     current: Option<usize>,
     /// The one that is or was shown, or while `hold` lasts the one that skips.
     last: Option<SourceId>,
-    /// Until when no other player may take over. Players pause for a moment when they skip.
+    /// Until when no other player may take over. Players pause for a moment when they skip or seek.
     hold: Option<Instant>,
 }
 
@@ -174,8 +176,8 @@ impl Players {
         if taken {
             self.last = Some(player.clone());
             // A pause that was asked for is a real one.
-            let skips = command != Command::PlayPause;
-            self.hold = skips.then(|| Instant::now() + CHANGE_WINDOW + CHANGE_GRACE);
+            let moves = command != Command::PlayPause;
+            self.hold = moves.then(|| Instant::now() + CHANGE_WINDOW + CHANGE_GRACE);
         }
         taken
     }

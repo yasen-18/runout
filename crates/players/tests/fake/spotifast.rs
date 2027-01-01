@@ -34,12 +34,22 @@ fn main() {
             return;
         }
         [word @ ("next" | "previous")] => return log(word),
+        ["seek-to", seconds] => {
+            // Words in the log have no spaces.
+            log(&format!("seek-to:{seconds}"));
+            let position = seconds.parse::<u64>().expect("whole seconds") * 1000;
+            std::fs::write(exe.with_extension("position"), position.to_string()).expect("write");
+            return;
+        }
         _ => std::process::exit(64),
     }
     log("start");
+    // Where it was last told to go, if it was.
+    let position = std::fs::read_to_string(exe.with_extension("position"));
+    let track = position.map_or(TRACK.into(), |position| TRACK.replace("61500", &position));
     match mode.trim() {
-        "playing" => print(&format!("playing{TRACK}{EXTRAS}\n")),
-        "paused" => print(&format!("paused{TRACK}{EXTRAS}\n")),
+        "playing" => print(&format!("playing{track}{EXTRAS}\n")),
+        "paused" => print(&format!("paused{track}{EXTRAS}\n")),
         // Whatever the `tsv` file next to the exe says, for trying the app by hand.
         "file" => write(&std::fs::read(exe.with_extension("tsv")).unwrap_or_default()),
         "stopped" => print("stopped\n"),

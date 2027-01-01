@@ -23,7 +23,7 @@ use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUnini
 use windows::core::{Error, Result};
 
 pub use pure::AppFilter;
-use pure::{RawTimeline, ticks_since_1601};
+use pure::{RawTimeline, ticks_since_1601, to_ticks};
 
 use crate::source::{Command, Event, PlayerSource, Reading, SourceId, rank};
 use crate::spotifast::Nudge;
@@ -275,6 +275,14 @@ impl Worker {
             Command::PlayPause => session.TryTogglePlayPauseAsync(),
             Command::Next => session.TrySkipNextAsync(),
             Command::Previous => session.TrySkipPreviousAsync(),
+            // The player's own times need not begin at zero.
+            Command::SeekTo(position) => session
+                .GetTimelineProperties()
+                .and_then(|timeline| timeline.StartTime())
+                .and_then(|start| {
+                    let position = start.Duration.saturating_add(to_ticks(position));
+                    session.TryChangePlaybackPositionAsync(position)
+                }),
         };
         match request.and_then(|request| wait(|done| request.when(done))) {
             Ok(true) => {}

@@ -191,6 +191,10 @@ pub struct State {
     pub recent: Vec<Arc<Picture>>,
     pub title: String,
     pub artist: String,
+    /// Written in place of the artist while it is there, and without a fade.
+    pub note: Option<String>,
+    /// While a hand holds the record: how many turns it has made since it took hold, clockwise.
+    pub turned: Option<f64>,
     /// `false` holds the record still and freezes the light. Covers still fade.
     pub animate: bool,
     pub drift_light: bool,
@@ -215,6 +219,8 @@ impl Default for State {
             recent: Vec::new(),
             title: String::new(),
             artist: String::new(),
+            note: None,
+            turned: None,
             animate: true,
             drift_light: true,
             look: Look::default(),

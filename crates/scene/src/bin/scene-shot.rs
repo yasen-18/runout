@@ -246,6 +246,8 @@ fn main() -> Result<(), Error> {
         volume: options.volume,
         knob_lit: options.knob_lit,
         lamp_on: options.lamp_on,
+        // Nobody holds the record.
+        ..State::default()
     });
 
     let screen = Offscreen::new(options.size)?;

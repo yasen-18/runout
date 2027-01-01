@@ -13,6 +13,7 @@ mod instance;
 mod log;
 mod lookup;
 mod lyrics;
+mod needle;
 mod options;
 mod settings;
 mod show;

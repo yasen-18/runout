@@ -46,9 +46,19 @@ pub struct Turn {
     /// 0 at rest, 1 at full speed; the speed follows it smoothly.
     ramp: f64,
     angle: f64,
+    /// How far the hand that holds it had turned it when last looked at.
+    by_hand: Option<f64>,
 }
 
 impl Turn {
+    /// Goes where the hand goes, which has made `turned` turns since it took hold. Let go, the record
+    /// starts from rest.
+    fn hold(&mut self, turned: f64) {
+        let more = turned - self.by_hand.replace(turned).unwrap_or(0.0);
+        self.angle = (self.angle + more * std::f64::consts::TAU).rem_euclid(std::f64::consts::TAU);
+        self.ramp = 0.0;
+    }
+
     /// Integrates exactly, so the angle does not depend on how time is cut into frames.
     pub fn advance(&mut self, seconds: f64, spinning: bool) {
         let (goal, ramp_seconds) = if spinning {
@@ -213,6 +223,14 @@ impl<T: Clone + PartialEq> Fade<T> {
         }
     }
 
+    /// Without a fade, and ending one that is running.
+    fn jump(&mut self, wish: &T) {
+        self.changed |= self.start.is_some() || *wish != self.to;
+        self.start = None;
+        self.from = wish.clone();
+        self.to = wish.clone();
+    }
+
     pub fn is_running(&self) -> bool {
         self.start.is_some()
     }
@@ -357,10 +375,20 @@ impl Motion {
                 .min(LONGEST_STEP)
         });
         let spinning = state.spinning && state.animate;
-        self.turn.advance(elapsed, spinning);
+        match state.turned {
+            Some(turned) => self.turn.hold(turned),
+            None => {
+                self.turn.by_hand = None;
+                self.turn.advance(elapsed, spinning);
+            }
+        }
 
         self.words.settle(now);
-        self.words.follow(&words(state), now);
+        if state.note.is_some() {
+            self.words.jump(&words(state));
+        } else {
+            self.words.follow(&words(state), now);
+        }
         self.lyrics.settle(now);
         self.lyrics.follow(&state.lyrics, now);
         self.cover.settle(now);
@@ -419,7 +447,7 @@ fn words(state: &State) -> Words {
     }
     Words {
         title: state.title.clone(),
-        artist: state.artist.clone(),
+        artist: state.note.as_ref().unwrap_or(&state.artist).clone(),
     }
 }
 
@@ -457,7 +485,7 @@ mod tests {
         for steps in [10, 37, 1000] {
             let mut turn = Turn {
                 ramp: 1.0,
-                angle: 0.0,
+                ..Turn::default()
             };
             for _ in 0..steps {
                 turn.advance(1.0 / f64::from(steps), true);
@@ -727,6 +755,76 @@ mod tests {
         }
         assert_eq!(drift.weights(), [1.0, 0.0, 1.0, 1.0, 1.0]);
         assert!(!drift.refresh(motion.lighting(), after(start, 9.0)));
+    }
+
+    #[test]
+    fn a_held_record_goes_where_the_hand_goes() {
+        let start = Instant::now();
+        let mut state = State {
+            spinning: true,
+            ..State::default()
+        };
+        let mut motion = Motion::new(&state);
+        run(&mut motion, &state, start, 1.0);
+        let (angle, clock) = (motion.turn.angle(), motion.lighting().clock);
+        for (frame, turned) in [0.1, 0.35, 2.0, -0.25, -0.25].into_iter().enumerate() {
+            state.turned = Some(turned);
+            let now = after(start, 1.1 + frame as f64 / 10.0);
+            assert!(motion.step(&state, now, |_| true).moving);
+            let off = motion.turn.angle() / std::f64::consts::TAU - turned;
+            let off = (off - angle / std::f64::consts::TAU).rem_euclid(1.0);
+            assert!(off.min(1.0 - off) < 1e-9, "{turned}: {off}");
+        }
+        assert_eq!(motion.lighting().clock, clock);
+
+        // Let go, it gets going again from where it is. The next hand starts afresh.
+        let there = motion.turn.angle();
+        state.turned = None;
+        motion.step(&state, after(start, 1.52), |_| true);
+        let on = motion.turn.angle() - there;
+        assert!(on > 0.0 && on < 0.01, "{on}");
+        let there = motion.turn.angle();
+        state.turned = Some(0.0);
+        motion.step(&state, after(start, 1.54), |_| true);
+        assert_eq!(motion.turn.angle(), there);
+
+        // That works with a record at rest too, and without animation.
+        (state.spinning, state.animate) = (false, false);
+        let mut motion = Motion::new(&state);
+        state.turned = Some(0.25);
+        assert!(!motion.step(&state, start, |_| true).moving);
+        assert!((motion.turn.angle().to_degrees() - 90.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_note_takes_the_place_of_the_artist_at_once() {
+        let start = Instant::now();
+        let mut state = State {
+            title: "Tea".into(),
+            artist: "The Invented".into(),
+            ..State::default()
+        };
+        let mut motion = Motion::new(&state);
+        motion.step(&state, start, |_| true);
+        for (i, note) in ["1:00", "1:01"].into_iter().enumerate() {
+            state.note = Some(note.into());
+            let now = after(start, 1.0 + i as f64 / 100.0);
+            let changes = motion.step(&state, now, |_| true);
+            assert!(changes.words && !changes.moving);
+            assert_eq!(motion.words.from, motion.words.to);
+            assert_eq!(motion.words.to.title, "Tea");
+            assert_eq!(motion.words.to.artist, note);
+            assert!(!motion.step(&state, now, |_| true).words);
+        }
+        state.note = None;
+        assert!(motion.step(&state, after(start, 2.0), |_| true).moving);
+        assert_eq!(motion.words.from.artist, "1:01");
+        assert_eq!(motion.words.to.artist, "The Invented");
+        // Also in the middle of a fade.
+        state.note = Some("1:02".into());
+        let changes = motion.step(&state, after(start, 2.1), |_| true);
+        assert!(changes.words && !changes.moving);
+        assert_eq!(motion.words.from.artist, "1:02");
     }
 
     #[test]

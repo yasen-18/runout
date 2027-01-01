@@ -5,11 +5,12 @@
 use std::cell::Cell;
 use std::io::Read;
 
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Media::{
-    MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
-    SystemMediaTransportControlsButton as Button,
+    MediaPlaybackStatus, MediaPlaybackType, PlaybackPositionChangeRequestedEventArgs,
+    SystemMediaTransportControls, SystemMediaTransportControlsButton as Button,
     SystemMediaTransportControlsButtonPressedEventArgs,
+    SystemMediaTransportControlsTimelineProperties as Timeline,
 };
 use windows::Storage::Streams::{
     DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
@@ -26,6 +27,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, Ref, Result, factory, w};
 
 const SONGS: [&str; 3] = ["Glass Harbour", "Second Tide", "Low Lantern"];
+/// Where its time begins and ends, in seconds. Nothing says that it has to begin at zero.
+const TIME: (i64, i64) = (5, 205);
+/// What it is told to do comes as one of these: a button, or a second to go to.
+const PRESSED: u32 = WM_APP;
+const SOUGHT: u32 = WM_APP + 1;
 
 fn main() -> Result<()> {
     // SAFETY: plain calls on a thread of our own with valid arguments. The window is never shown.
@@ -61,7 +67,14 @@ fn main() -> Result<()> {
     };
     controls.ButtonPressed(&TypedEventHandler::new(
         move |_, pressed: Ref<'_, SystemMediaTransportControlsButtonPressedEventArgs>| {
-            post(WM_APP, pressed.ok()?.Button()?.0 as usize);
+            post(PRESSED, pressed.ok()?.Button()?.0 as usize);
+            Ok(())
+        },
+    ))?;
+    controls.PlaybackPositionChangeRequested(&TypedEventHandler::new(
+        move |_, asked: Ref<'_, PlaybackPositionChangeRequestedEventArgs>| {
+            let position = asked.ok()?.RequestedPlaybackPosition()?;
+            post(SOUGHT, (position.Duration / TICKS) as usize);
             Ok(())
         },
     ))?;
@@ -72,11 +85,17 @@ fn main() -> Result<()> {
 
     let song = Cell::new(0);
     show(&controls, SONGS[0], MediaPlaybackStatus::Playing)?;
+    go_to(&controls, TIME.0)?;
     println!("ready");
     let mut message = MSG::default();
     // SAFETY: `message` is a valid out-parameter and filled before it is used.
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
-        if message.message != WM_APP || !message.hwnd.is_invalid() {
+        if message.message == SOUGHT && message.hwnd.is_invalid() {
+            println!("seek {}", message.wParam.0);
+            go_to(&controls, message.wParam.0 as i64)?;
+            continue;
+        }
+        if message.message != PRESSED || !message.hwnd.is_invalid() {
             // SAFETY: as above.
             unsafe { DispatchMessageW(&message) };
             continue;
@@ -104,6 +123,22 @@ fn main() -> Result<()> {
         show(&controls, SONGS[song.get()], status)?;
     }
     Ok(())
+}
+
+/// Windows counts time in steps of 100 ns.
+const TICKS: i64 = 10_000_000;
+
+fn go_to(controls: &SystemMediaTransportControls, second: i64) -> Result<()> {
+    let at = |second| TimeSpan {
+        Duration: second * TICKS,
+    };
+    let timeline = Timeline::new()?;
+    timeline.SetStartTime(at(TIME.0))?;
+    timeline.SetMinSeekTime(at(TIME.0))?;
+    timeline.SetPosition(at(second))?;
+    timeline.SetMaxSeekTime(at(TIME.1))?;
+    timeline.SetEndTime(at(TIME.1))?;
+    controls.UpdateTimelineProperties(&timeline)
 }
 
 fn show(

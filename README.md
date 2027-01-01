@@ -41,6 +41,7 @@ The things on the desktop work:
 | Do this | And this happens |
 |---|---|
 | Drag the knob on the record player, or turn the mouse wheel over it | The volume of Windows changes. The knob also follows when you change the volume elsewhere. |
+| Hold the record and spin it | You move through the song, forwards or back: one turn is 15 seconds. The time is shown below the title, and the music jumps there when you let go. |
 | Click the record, or the start button of the silver turntable | Play or pause |
 | Click the cover on the stand | Next song |
 | Click the stack of covers | Previous song |

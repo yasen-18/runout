@@ -71,7 +71,15 @@ fn spotify_is_shown_and_takes_commands() {
     wait_for(&|r| state(r) == PlayState::Paused, Some(Command::Next));
     wait_for(&|r| title(r) == "Second Tide", Some(Command::Previous));
     wait_for(&|r| title(r) == "Glass Harbour", Some(Command::PlayPause));
-    wait_for(&|r| state(r) == PlayState::Playing, None);
-    let pressed: Vec<_> = lines.take(4).collect();
-    assert_eq!(pressed, ["pause", "next", "previous", "play"]);
+    let to = Duration::from_secs(90);
+    wait_for(
+        &|r| {
+            state(r) == PlayState::Playing && !r.snapshot.track.clone().unwrap().duration.is_zero()
+        },
+        Some(Command::SeekTo(to)),
+    );
+    wait_for(&|r| r.snapshot.position_at(Instant::now()) >= to, None);
+    let pressed: Vec<_> = lines.take(5).collect();
+    // Its time begins at five seconds.
+    assert_eq!(pressed, ["pause", "next", "previous", "play", "seek 95"]);
 }

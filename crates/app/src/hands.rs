@@ -1,4 +1,4 @@
-//! Turns what the mouse does on the desktop into turns of the knob and clicks on things.
+//! Turns what the mouse does on the desktop into turns of the knob and the record, and clicks on things.
 
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,7 +18,9 @@ const NOTCH: f32 = 0.02;
 const SLIP: i32 = 6;
 /// More in one movement means that the pointer jumped across the knob. A hand turns it by a few
 /// degrees at a time, and nobody wants the music suddenly much louder.
-const MOST_DEGREES: f64 = 30.0;
+const MOST_OF_KNOB: f64 = 30.0;
+/// The same for the record, which can be spun faster and does no harm.
+const MOST_OF_RECORD: f64 = 90.0;
 /// How far the pointer may be, in pixels, from where icons were last looked for.
 const SAME_PLACE: i32 = 4;
 /// After this time icons are looked for again, as a new file may have appeared. Until the answer is
@@ -35,6 +37,10 @@ pub enum Deed {
     Light(bool),
     /// By this much of the whole volume.
     Turn(f32),
+    /// The record, by so many turns clockwise. It is held from the first of these on.
+    Spin(f64),
+    /// Of the record.
+    LetGo,
     Click(Thing),
 }
 
@@ -52,16 +58,19 @@ struct Spot {
 impl Spot {
     fn angle(&self, event: &Event) -> Option<f64> {
         let (x, y) = (event.x - self.corner.0, event.y - self.corner.1);
-        self.map.around_knob(f64::from(x), f64::from(y))
+        self.map.around(self.thing, f64::from(x), f64::from(y))
     }
 }
 
 enum Held {
     Nothing,
-    Knob {
+    /// The knob or the record. Windows does not know that the button is down.
+    Dial {
         spot: Spot,
         /// Where around it the pointer was last.
         angle: Option<f64>,
+        /// Where the record was pressed, for as long as that can become a click.
+        click: Option<(i32, i32)>,
     },
     Thing {
         thing: Thing,
@@ -93,28 +102,37 @@ impl Hand {
         match event.kind {
             Kind::Move => (false, self.follow(event, look)),
             Kind::Press => {
-                self.held = Held::Nothing;
+                // Windows does not tell of every release.
+                let dropped = self.open();
                 let Some(spot) = look() else {
-                    return (false, None);
+                    return (false, dropped);
                 };
-                if spot.thing != Thing::Knob {
-                    self.held = Held::Thing {
-                        thing: spot.thing,
-                        at: (event.x, event.y),
+                let (is_knob, at) = (spot.thing == Thing::Knob, (event.x, event.y));
+                if (is_knob || spot.thing == Thing::Record) && spot.icon == Some(false) {
+                    self.held = Held::Dial {
+                        angle: spot.angle(&event),
+                        click: (!is_knob).then_some(at),
+                        spot,
                     };
-                    return (false, None);
+                    // Otherwise Explorer would draw its selection frame.
+                    return (true, dropped.or_else(|| self.light(is_knob)));
                 }
-                if spot.icon != Some(false) {
-                    return (false, None);
+                if !is_knob {
+                    let thing = spot.thing;
+                    self.held = Held::Thing { thing, at };
                 }
-                let angle = spot.angle(&event);
-                self.held = Held::Knob { spot, angle };
-                // Otherwise Explorer would draw its selection frame.
-                (true, self.light(true))
+                (false, dropped)
             }
             Kind::Release => match std::mem::replace(&mut self.held, Held::Nothing) {
                 Held::Nothing => (false, None),
-                Held::Knob { .. } => (true, None),
+                Held::Dial { spot, click, .. } => {
+                    let deed = match spot.thing {
+                        Thing::Record if click.is_some() => Some(Deed::Click(Thing::Record)),
+                        Thing::Record => Some(Deed::LetGo),
+                        _ => None,
+                    };
+                    (true, deed)
+                }
                 Held::Thing { thing, .. } => {
                     let is_there = look().is_some_and(|spot| {
                         // The stack may have grown or moved on meanwhile.
@@ -131,26 +149,41 @@ impl Hand {
                 let on_knob = look().is_some_and(|spot| is_free_knob(&spot));
                 (on_knob, on_knob.then_some(Deed::Turn(notches * NOTCH)))
             }
-            Kind::Gone => {
-                self.held = Held::Nothing;
-                (false, self.light(false))
-            }
+            Kind::Gone => (false, self.open().or_else(|| self.light(false))),
         }
+    }
+
+    /// Drops what it holds, without a click.
+    fn open(&mut self) -> Option<Deed> {
+        let held = std::mem::replace(&mut self.held, Held::Nothing);
+        let was_turning = matches!(
+            held,
+            Held::Dial { spot, click: None, .. } if spot.thing == Thing::Record
+        );
+        was_turning.then_some(Deed::LetGo)
     }
 
     fn follow(&mut self, event: Event, look: impl Fn() -> Option<Spot>) -> Option<Deed> {
         match &mut self.held {
-            Held::Knob { spot, angle } => {
+            Held::Dial { spot, angle, click } => {
+                if click.is_some_and(|at| !has_slipped(at, &event)) {
+                    return None;
+                }
+                *click = None;
                 // Too near to its middle there is no angle, and the next one starts afresh.
                 let before = std::mem::replace(angle, spot.angle(&event));
                 let turned = (*angle)? - before?;
                 let turned = (turned + 180.0).rem_euclid(360.0) - 180.0;
-                let share = (turned / KNOB_DEGREES) as f32;
-                return (turned != 0.0 && turned.abs() <= MOST_DEGREES)
-                    .then_some(Deed::Turn(share));
+                let (most, deed) = if spot.thing == Thing::Knob {
+                    let share = (turned / KNOB_DEGREES) as f32;
+                    (MOST_OF_KNOB, Deed::Turn(share))
+                } else {
+                    (MOST_OF_RECORD, Deed::Spin(turned / 360.0))
+                };
+                return (turned != 0.0 && turned.abs() <= most).then_some(deed);
             }
             Held::Thing { at, .. } => {
-                if (event.x - at.0).abs().max((event.y - at.1).abs()) > SLIP {
+                if has_slipped(*at, &event) {
                     self.held = Held::Nothing;
                 }
             }
@@ -166,6 +199,10 @@ impl Hand {
     fn light(&mut self, on: bool) -> Option<Deed> {
         (std::mem::replace(&mut self.lit, on) != on).then_some(Deed::Light(on))
     }
+}
+
+fn has_slipped(from: (i32, i32), event: &Event) -> bool {
+    (event.x - from.0).abs().max((event.y - from.1).abs()) > SLIP
 }
 
 fn is_free_knob(spot: &Spot) -> bool {
@@ -198,7 +235,13 @@ impl Known {
 enum Task {
     /// Not before the given time. Only the latest of these counts.
     LookForIcon((i32, i32), Instant),
-    Click(Deed, (i32, i32), Instant),
+    Click {
+        deed: Deed,
+        at: (i32, i32),
+        when: Instant,
+        /// From Windows, which did not get to know of this click.
+        was_kept: bool,
+    },
 }
 
 pub struct Hands {
@@ -242,16 +285,25 @@ impl Hands {
                 })
             };
             let (keep, deed) = hand.feel(event, look);
-            if event.kind == Kind::Release && !keep {
-                // Explorer may put an icon down here, but gets to know of this only after us.
-                known.set(None);
-                let later = Instant::now() + PUT_DOWN;
-                let _ = tasks.send(Task::LookForIcon((event.x, event.y), later));
+            if event.kind == Kind::Release {
+                let mut when = Instant::now();
+                if !keep {
+                    // Explorer may put an icon down here, but gets to know of this only after us.
+                    known.set(None);
+                    when += PUT_DOWN;
+                }
+                // Nobody has looked here while something was held, and it may be held again at once.
+                let _ = tasks.send(Task::LookForIcon((event.x, event.y), when));
             }
             match deed {
                 Some(Deed::Turn(by)) => turn(by),
                 Some(deed @ Deed::Click(_)) => {
-                    let _ = tasks.send(Task::Click(deed, (event.x, event.y), Instant::now()));
+                    let _ = tasks.send(Task::Click {
+                        deed,
+                        at: (event.x, event.y),
+                        when: Instant::now(),
+                        was_kept: keep,
+                    });
                 }
                 Some(deed) => act(deed),
                 None => {}
@@ -303,8 +355,18 @@ fn work(inbox: &mpsc::Receiver<Task>, known: &Known, act: impl Fn(Deed), again: 
         for task in first.into_iter().chain(inbox.try_iter()) {
             match task {
                 Task::LookForIcon(at, when) => place = Some((at, when)),
-                Task::Click(deed, (x, y), when) => {
-                    let is_free = match mouse::desktop_at(x, y) {
+                Task::Click {
+                    deed,
+                    at: (x, y),
+                    when,
+                    was_kept,
+                } => {
+                    let ground = mouse::desktop_at(x, y);
+                    // It closes menus and the like, as any click on the desktop.
+                    if was_kept && ground.is_some() && when.elapsed() < LATE {
+                        mouse::click((x, y), SLIP);
+                    }
+                    let is_free = match ground {
                         Some(Ground::Bare) => true,
                         // What is known may be older than what was put down here.
                         Some(Ground::WithIcons) => when.elapsed() < LATE && !mouse::is_icon(x, y),
@@ -333,25 +395,31 @@ fn work(inbox: &mpsc::Receiver<Task>, known: &Known, act: impl Fn(Deed), again: 
 mod tests {
     use super::*;
 
-    /// A monitor whose corner is at (-1000, 100), with a knob of radius 50 at (200, 200) on it and a
-    /// record to its left.
+    /// A monitor whose corner is at (-1000, 100), with a knob of radius 50 at (200, 200) on it, a
+    /// record to its left and a cover below that.
     const KNOB: (i32, i32) = (-800, 300);
     const RECORD: (i32, i32) = (-950, 300);
+    const COVER: (i32, i32) = (-950, 500);
 
     fn spot(x: i32, y: i32, icon: Option<bool>) -> Option<Spot> {
-        let square = |x: f64, half: f64| {
+        let square = |x: f64, y: f64, half: f64| {
             vec![
-                (x - half, 200.0 - half),
-                (x + half, 200.0 - half),
-                (x + half, 200.0 + half),
-                (x - half, 200.0 + half),
+                (x - half, y - half),
+                (x + half, y - half),
+                (x + half, y + half),
+                (x - half, y + half),
             ]
         };
         let things = [
-            (Thing::Knob, square(200.0, 50.0)),
-            (Thing::Record, square(50.0, 40.0)),
+            (Thing::Knob, square(200.0, 200.0, 50.0)),
+            (Thing::Record, square(50.0, 200.0, 40.0)),
+            (Thing::Cover, square(50.0, 400.0, 40.0)),
         ];
-        let map = Arc::new(Map::of(&things, Some(((200.0, 200.0), (50.0, 50.0)))));
+        let dials = [
+            ((200.0, 200.0), (50.0, 50.0)),
+            ((50.0, 200.0), (20.0, 20.0)),
+        ];
+        let map = Arc::new(Map::of(&things, dials));
         let corner = (-1000, 100);
         let thing = map.at(f64::from(x - corner.0), f64::from(y - corner.1), 5)?;
         Some(Spot {
@@ -427,21 +495,87 @@ mod tests {
 
     #[test]
     fn a_click_ends_where_it_began() {
+        for (place, thing) in [(RECORD, Thing::Record), (COVER, Thing::Cover)] {
+            let mut hand = Hand::new();
+            let click = Some(Deed::Click(thing));
+            // The record could be about to be turned, and then a selection frame would be in the way.
+            // For the rest Windows gets these too.
+            let kept = thing == Thing::Record;
+            assert_eq!(feel(&mut hand, Kind::Press, place), (kept, None));
+            let near = (place.0 + 3, place.1 - 2);
+            assert_eq!(feel(&mut hand, Kind::Move, near), (false, None));
+            assert_eq!(feel(&mut hand, Kind::Release, near), (kept, click));
+            assert_eq!(feel(&mut hand, Kind::Release, near), (false, None));
+            // Going away is no click, even if the pointer comes back.
+            feel(&mut hand, Kind::Press, place);
+            feel(&mut hand, Kind::Move, (place.0 + 30, place.1));
+            feel(&mut hand, Kind::Move, place);
+            let (_, deed) = feel(&mut hand, Kind::Release, place);
+            assert!(!matches!(deed, Some(Deed::Click(_))), "{deed:?}");
+            // Nor is it one if it begins elsewhere.
+            feel(&mut hand, Kind::Press, (0, 0));
+            assert_eq!(feel(&mut hand, Kind::Release, place), (false, None));
+        }
+    }
+
+    #[test]
+    fn the_record_turns_with_the_hand() {
+        let at = |degrees: i32, far: f64| {
+            let (sin, cos) = f64::from(degrees).to_radians().sin_cos();
+            let (x, y) = ((far * sin).round() as i32, (-far * cos).round() as i32);
+            (RECORD.0 + x, RECORD.1 + y)
+        };
+        for way in [1, -1] {
+            let mut hand = Hand::new();
+            assert_eq!(feel(&mut hand, Kind::Press, at(0, 38.0)), (true, None));
+            let mut turns = 0.0;
+            // One and a half times around, and out over the knob, which is neither lit nor turned.
+            for step in 1..=36 {
+                let place = at(way * step * 15, if step < 20 { 38.0 } else { 150.0 });
+                match feel(&mut hand, Kind::Move, place) {
+                    (false, Some(Deed::Spin(by))) => turns += by,
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert!((turns - f64::from(way) * 1.5).abs() < 0.01, "{turns}");
+            let end = at(way * 180, 150.0);
+            assert_eq!(
+                feel(&mut hand, Kind::Release, end),
+                (true, Some(Deed::LetGo))
+            );
+            assert_eq!(feel(&mut hand, Kind::Release, end), (false, None));
+        }
+    }
+
+    #[test]
+    fn the_next_press_lets_go_of_a_record_whose_release_was_not_seen() {
+        for (place, kept) in [
+            ((0, 0), false),
+            (COVER, false),
+            (RECORD, true),
+            (KNOB, true),
+        ] {
+            let mut hand = Hand::new();
+            feel(&mut hand, Kind::Press, (RECORD.0 + 30, RECORD.1));
+            feel(&mut hand, Kind::Move, (RECORD.0 + 30, RECORD.1 + 10));
+            let press = feel(&mut hand, Kind::Press, place);
+            assert_eq!(press, (kept, Some(Deed::LetGo)), "{place:?}");
+            // This one is a hold of its own.
+            let (_, deed) = feel(&mut hand, Kind::Release, place);
+            assert_ne!(deed, Some(Deed::LetGo), "{place:?}");
+        }
+    }
+
+    #[test]
+    fn a_record_is_let_go_when_nothing_more_can_be_seen() {
         let mut hand = Hand::new();
-        let click = Some(Deed::Click(Thing::Record));
-        // Windows gets these too, so that the desktop works as always.
-        assert_eq!(feel(&mut hand, Kind::Press, RECORD), (false, None));
-        let near = (RECORD.0 + 3, RECORD.1 - 2);
-        assert_eq!(feel(&mut hand, Kind::Move, near), (false, None));
-        assert_eq!(feel(&mut hand, Kind::Release, near), (false, click));
-        assert_eq!(feel(&mut hand, Kind::Release, near), (false, None));
-        // A selection frame is no click, even if it comes back.
-        feel(&mut hand, Kind::Press, RECORD);
-        feel(&mut hand, Kind::Move, (RECORD.0 + 30, RECORD.1));
-        feel(&mut hand, Kind::Move, RECORD);
-        assert_eq!(feel(&mut hand, Kind::Release, RECORD), (false, None));
-        // Nor is one that begins elsewhere.
-        feel(&mut hand, Kind::Press, (0, 0));
+        feel(&mut hand, Kind::Press, (RECORD.0 + 30, RECORD.1));
+        // It may have become a click, and that is not wanted any more.
+        assert_eq!(feel(&mut hand, Kind::Gone, (0, 0)), (false, None));
+        feel(&mut hand, Kind::Press, (RECORD.0 + 30, RECORD.1));
+        feel(&mut hand, Kind::Move, (RECORD.0 + 30, RECORD.1 + 10));
+        let gone = feel(&mut hand, Kind::Gone, (0, 0));
+        assert_eq!(gone, (false, Some(Deed::LetGo)));
         assert_eq!(feel(&mut hand, Kind::Release, RECORD), (false, None));
     }
 

@@ -24,14 +24,18 @@ use windows::Win32::UI::Accessibility::{
     ROLE_SYSTEM_LISTITEM, ROLE_SYSTEM_PUSHBUTTON, ROLE_SYSTEM_TEXT, SetWinEventHook,
     UnhookWinEvent,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EVENT_SYSTEM_DESKTOPSWITCH, GA_ROOT, GUI_INMENUMODE, GUI_POPUPMENUMODE,
     GUI_SYSTEMMENUMODE, GUITHREADINFO, GW_HWNDNEXT, GWL_EXSTYLE, GetAncestor, GetCursorPos,
-    GetGUIThreadInfo, GetMessageW, GetWindow, GetWindowLongPtrW, HC_ACTION, HHOOK, IsWindowVisible,
-    MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WindowFromPoint,
+    GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindow, GetWindowLongPtrW, HC_ACTION,
+    HHOOK, IsWindowVisible, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    SM_SWAPBUTTON, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+    WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WindowFromPoint,
 };
 
 use crate::coverage::stands_for_desktop;
@@ -50,6 +54,8 @@ const WM_AGAIN: u32 = WM_APP + 1;
 /// For how long a window under the pointer is not judged again. Looking at all windows below it
 /// takes too long for every movement.
 const JUDGED_FOR: Duration = Duration::from_millis(250);
+/// Marks a click of our own, which `feel` is not asked about.
+const OURS: usize = 0x52_75_6E_6F;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -293,6 +299,7 @@ unsafe extern "system" fn procedure(code: i32, message: WPARAM, data: LPARAM) ->
         // SAFETY: for this code `data` points at the structure during the call.
         let info = unsafe { &*(data.0 as *const MSLLHOOKSTRUCT) };
         let kind = match message.0 as u32 {
+            _ if info.dwExtraInfo == OURS => None,
             WM_MOUSEMOVE => Some(Kind::Move),
             WM_LBUTTONDOWN => Some(Kind::Press),
             WM_LBUTTONUP => Some(Kind::Release),
@@ -309,6 +316,38 @@ unsafe extern "system" fn procedure(code: i32, message: WPARAM, data: LPARAM) ->
     }
     // SAFETY: passes the original arguments on.
     unsafe { CallNextHookEx(None, code, message, data) }
+}
+
+/// Gives Windows a click in place of one that was kept from it, unless the pointer is more than `most`
+/// pixels away from there by now.
+pub fn click(at: (i32, i32), most: i32) {
+    let is_near = |(x, y): (i32, i32)| (x - at.0).abs().max((y - at.1).abs()) <= most;
+    if !pointer().is_some_and(is_near) {
+        return;
+    }
+    // Windows swaps the buttons of a left-handed mouse only after this.
+    // SAFETY: no preconditions.
+    let is_swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let buttons = if is_swapped {
+        [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]
+    } else {
+        [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]
+    };
+    let input = |flags: MOUSE_EVENT_FLAGS| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: flags,
+                dwExtraInfo: OURS,
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: complete structures of the size given.
+    let sent = unsafe { SendInput(&buttons.map(input), size_of::<INPUT>() as i32) };
+    if sent != 2 {
+        log!("Windows did not take a click back");
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

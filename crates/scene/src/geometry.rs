@@ -1,6 +1,6 @@
 //! Where things land on the screen.
 
-use glam::{DMat3, DVec2, DVec3};
+use glam::{DMat2, DMat3, DVec2, DVec3};
 
 /// Four corners: top left, top right, bottom right, bottom left, as seen upright on the art.
 pub type Quad = [DVec2; 4];
@@ -98,6 +98,42 @@ pub fn quad_to_square(quad: &Quad) -> Option<DMat3> {
 pub fn project(matrix: &DMat3, point: DVec2) -> DVec2 {
     let DVec3 { x, y, z } = *matrix * point.extend(1.0);
     DVec2::new(x / z, y / z)
+}
+
+/// A round thing that can be turned, as it is seen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dial {
+    middle: DVec2,
+    /// From an offset on the screen to one on the thing itself, where the edge is at 1.
+    flat: DMat2,
+}
+
+impl Dial {
+    /// One that is as good as upright, filling a box of this middle and half this size.
+    pub fn upright(middle: DVec2, half: DVec2) -> Self {
+        let flat = DMat2::from_diagonal(half.recip());
+        Self { middle, flat }
+    }
+
+    /// One that fills the square seen as `quad`. `None` for a quad without area.
+    pub fn lying(quad: &Quad) -> Option<Self> {
+        let matrix = quad_to_square(quad)?;
+        let centre = DVec2::splat(0.5);
+        let middle = project(&matrix.inverse(), centre);
+        let depth = (matrix * middle.extend(1.0)).z;
+        // How the plane is stretched right at the middle. A straight line through it is seen as
+        // one, so this gives the right direction at any distance, even beyond the horizon.
+        let column = |column: DVec3| (column.truncate() - centre * column.z) / depth * 2.0;
+        let flat = DMat2::from_cols(column(matrix.x_axis), column(matrix.y_axis));
+        Some(Self { middle, flat })
+    }
+
+    /// Where a place on the screen lies around it, in degrees clockwise from the top. `None` too near to
+    /// the middle to tell.
+    pub fn angle(&self, at: DVec2) -> Option<f64> {
+        let offset = self.flat * (at - self.middle);
+        (offset.length() > 0.3).then(|| offset.x.atan2(-offset.y).to_degrees())
+    }
 }
 
 /// Whole-pixel rectangle: left, top, width, height.
@@ -214,6 +250,30 @@ mod tests {
         let crossing = a + (c - a) * along;
         let matrix = quad_to_square(&SKEWED).expect("quad has area");
         assert!(project(&matrix, crossing).distance(DVec2::splat(0.5)) < 1e-9);
+    }
+
+    #[test]
+    fn a_lying_dial_knows_directions_at_any_distance() {
+        let dial = Dial::lying(&SKEWED).expect("quad has area");
+        let to_screen = quad_to_square(&SKEWED).expect("quad has area").inverse();
+        for degrees in (-170..=180).step_by(10) {
+            let (sin, cos) = f64::from(degrees).to_radians().sin_cos();
+            let place =
+                |far: f64| project(&to_screen, DVec2::splat(0.5) + far * DVec2::new(sin, -cos));
+            for at in [place(0.2), place(0.5)] {
+                let got = dial.angle(at).expect("far enough");
+                let off = (got - f64::from(degrees) + 180.0).rem_euclid(360.0) - 180.0;
+                assert!(off.abs() < 1e-6, "{degrees}: {got}");
+                // Far outside, where the plane itself may no longer be seen.
+                let middle = place(0.0);
+                let same = dial
+                    .angle(middle + (at - middle) * 50.0)
+                    .expect("far enough");
+                assert!((same - got).abs() < 1e-6, "{degrees}: {same}");
+            }
+            assert_eq!(dial.angle(place(0.1)), None);
+        }
+        assert_eq!(Dial::lying(&[DVec2::ONE; 4]), None);
     }
 
     #[test]

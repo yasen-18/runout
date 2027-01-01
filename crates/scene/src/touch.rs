@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use glam::DVec2;
 
-use crate::geometry::{Area, Fit, Quad};
+use crate::geometry::{Area, Dial, Fit, Quad};
 use crate::room::Room;
 use crate::state::{Framing, Look};
 
@@ -31,8 +31,9 @@ const NAMES: [(&str, Thing); 4] = [
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Map {
     things: Vec<(Thing, Vec<DVec2>)>,
-    /// Middle of the top of the knob, and half its width and height.
-    knob: Option<(DVec2, DVec2)>,
+    knob: Option<Dial>,
+    /// By its label.
+    record: Option<Dial>,
 }
 
 impl Map {
@@ -71,20 +72,30 @@ impl Map {
                 let corners = fit.place_quad(&quad);
                 let low = corners.iter().fold(DVec2::INFINITY, |a, b| a.min(*b));
                 let high = corners.iter().fold(DVec2::NEG_INFINITY, |a, b| a.max(*b));
-                ((low + high) / 2.0, (high - low) / 2.0)
+                Dial::upright((low + high) / 2.0, (high - low) / 2.0)
             }),
+            record: room
+                .label
+                .and_then(|quad| Dial::lying(&fit.place_quad(&quad))),
         }
     }
 
-    /// A map of these outlines, the nearest first, with the middle of the knob and half its size.
-    pub fn of(things: &[(Thing, Vec<(f64, f64)>)], knob: Option<((f64, f64), (f64, f64))>) -> Self {
+    /// A map of these outlines, the nearest first, with the middles and half the sizes of the knob and the
+    /// label of the record.
+    pub fn of(
+        things: &[(Thing, Vec<(f64, f64)>)],
+        [knob, label]: [((f64, f64), (f64, f64)); 2],
+    ) -> Self {
+        let dial =
+            |(middle, half): ((f64, f64), (f64, f64))| Dial::upright(middle.into(), half.into());
         let outline = |points: &[(f64, f64)]| points.iter().map(|at| DVec2::from(*at)).collect();
         Self {
             things: things
                 .iter()
                 .map(|(t, points)| (*t, outline(points)))
                 .collect(),
-            knob: knob.map(|(middle, half)| (middle.into(), half.into())),
+            knob: Some(dial(knob)),
+            record: Some(dial(label)),
         }
     }
 
@@ -101,12 +112,15 @@ impl Map {
         Some(found.0)
     }
 
-    /// Where a place lies around the knob, in degrees clockwise from the top. `None` too near to its
-    /// middle to tell.
-    pub fn around_knob(&self, x: f64, y: f64) -> Option<f64> {
-        let (middle, half) = self.knob?;
-        let offset = (DVec2::new(x, y) - middle) / half;
-        (offset.length() > 0.3).then(|| offset.x.atan2(-offset.y).to_degrees())
+    /// Where a place lies around the knob or the record, in degrees clockwise from the top. `None` too
+    /// near to the middle to tell, and for things that do not turn.
+    pub fn around(&self, thing: Thing, x: f64, y: f64) -> Option<f64> {
+        let dial = match thing {
+            Thing::Knob => self.knob,
+            Thing::Record => self.record,
+            _ => None,
+        };
+        dial?.angle(DVec2::new(x, y))
     }
 }
 
@@ -268,13 +282,20 @@ mod tests {
     }
 
     #[test]
-    fn angles_around_the_knob_go_clockwise_from_the_top() {
+    fn angles_go_clockwise_from_the_top() {
         let map = map("touch-angle", &Look::default());
-        let (x, y) = middle(synthetic::KNOB);
-        assert_eq!(map.around_knob(x, y), None);
-        for (dx, dy, angle) in [(0.0, -1.0, 0.0), (1.0, 0.0, 90.0), (-1.0, 0.0, -90.0)] {
-            let got = map.around_knob(x + 500.0 * dx, y + 500.0 * dy);
-            assert!((got.expect("far enough") - angle).abs() < 1e-6, "{dx} {dy}");
+        for (thing, area) in [
+            (Thing::Knob, synthetic::KNOB),
+            (Thing::Record, synthetic::LABEL),
+        ] {
+            let (x, y) = middle(area);
+            assert_eq!(map.around(thing, x, y), None);
+            for (dx, dy, angle) in [(0.0, -1.0, 0.0), (1.0, 0.0, 90.0), (-1.0, 0.0, -90.0)] {
+                let got = map.around(thing, x + 500.0 * dx, y + 500.0 * dy);
+                let off = got.expect("far enough") - angle;
+                assert!(off.abs() < 1e-6, "{thing:?} {dx} {dy}");
+            }
+            assert_eq!(map.around(Thing::Cover, x + 500.0, y), None);
         }
     }
 

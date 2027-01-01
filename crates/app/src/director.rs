@@ -1,6 +1,7 @@
 //! The thread between the players and the room. It sleeps until something happens and wakes the
 //! renderer only when the picture should change.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -23,6 +24,7 @@ use crate::hands::Deed;
 use crate::log;
 use crate::lookup;
 use crate::lyrics::{Follower, Song};
+use crate::needle::Needle;
 use crate::settings::{Scene, Settings};
 use crate::show::{Show, looks_same};
 use crate::system;
@@ -159,6 +161,7 @@ struct Worker {
     energy_saver: bool,
     volume: f32,
     knob_lit: bool,
+    needle: Needle,
     is_day_now: fn() -> bool,
     is_day: bool,
     /// When to look again.
@@ -193,6 +196,7 @@ impl Worker {
             energy_saver: false,
             volume: State::default().volume,
             knob_lit: false,
+            needle: Needle::default(),
             is_day_now,
             is_day: is_day_now(),
             daylight_due: Instant::now() + DAYLIGHT_PAUSE,
@@ -234,11 +238,13 @@ impl Worker {
                 photo_failed: self.photo_failed,
             });
 
-            let next_line = self.lyrics.next_change(self.snapshot(), now);
+            let next_line = self.lyrics.next_change(self.snapshot(now).as_deref(), now);
             let daylight = (self.settings.scene == Scene::ByTime).then_some(self.daylight_due);
             let next = self.show.next_change(now).into_iter();
             let players = self.players.next_change();
-            let next = next.chain(next_line).chain(daylight).chain(players);
+            let needle = self.needle.next_change(now);
+            let next = next.chain(next_line).chain(daylight);
+            let next = next.chain(players).chain(needle);
             let message = match next.min() {
                 Some(at) => inbox.recv_timeout(at.saturating_duration_since(Instant::now())),
                 None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -273,14 +279,18 @@ impl Worker {
         }
     }
 
-    fn snapshot(&self) -> Option<&Snapshot> {
-        self.players.current().map(|reading| &reading.snapshot)
+    fn snapshot(&self, now: Instant) -> Option<Cow<'_, Snapshot>> {
+        let current = self.players.current()?;
+        Some(self.needle.correct(&current.snapshot, now))
     }
 
     fn state(&self, now: Instant) -> State {
         let lyrics = &self.settings.lyrics;
         State {
-            lyrics: self.lyrics.verse(self.snapshot(), now).map(Arc::new),
+            lyrics: self
+                .lyrics
+                .verse(self.snapshot(now).as_deref(), now)
+                .map(Arc::new),
             lyrics_style: LyricsStyle {
                 size: lyrics.size,
                 opacity: 1.0 - lyrics.transparency,
@@ -291,6 +301,8 @@ impl Worker {
             },
             volume: self.volume,
             knob_lit: self.knob_lit,
+            note: self.needle.note(),
+            turned: self.needle.turned(),
             // Nobody could switch it on again without controls.
             lamp_on: self.settings.lamp || !self.settings.controls,
             ..self.show.state(now)
@@ -358,12 +370,13 @@ impl Worker {
                 self.show.set_energy_saver(on);
             }
             Message::Volume(volume) => self.volume = volume,
-            Message::Deed(deed) => self.follow(deed),
+            Message::Deed(deed) => self.follow(deed, now),
             Message::Stop => {}
         }
     }
 
-    fn follow(&mut self, deed: Deed) {
+    fn follow(&mut self, deed: Deed, now: Instant) {
+        let current = self.players.current().map(|reading| &reading.snapshot);
         let command = match deed {
             Deed::Light(on) => {
                 self.knob_lit = on;
@@ -371,6 +384,14 @@ impl Worker {
             }
             // Goes straight to Windows, which then reports the new volume.
             Deed::Turn(_) | Deed::Click(Thing::Knob) => return,
+            Deed::Spin(by) => {
+                self.needle.turn(by, current, now);
+                return;
+            }
+            Deed::LetGo => match self.needle.let_go(current, now) {
+                Some(position) => Command::SeekTo(position),
+                None => return,
+            },
             Deed::Click(Thing::Lamp) => {
                 self.board.store.change(|settings| settings.lamp ^= true);
                 return;
@@ -386,13 +407,15 @@ impl Worker {
         } else {
             ", but there is nothing to tell"
         };
-        log::write(&format!("click: {command:?} for {player}{outcome}"));
+        log::write(&format!("by hand: {command:?} for {player}{outcome}"));
     }
 
     fn read_players(&mut self, now: Instant) {
         self.players.refresh();
         let current = self.players.current();
         self.show.read(current, self.players.readings(), now);
+        self.needle
+            .read(current.map(|reading| &reading.snapshot), now);
         self.lyrics
             .read(current.map(|reading| &reading.snapshot), now);
         let source = current.map(|reading: &Reading| &reading.source);
@@ -815,6 +838,57 @@ mod tests {
         stage.wait_for(|state| !state.lamp_on);
         click(Thing::Lamp);
         stage.wait_for(|state| state.lamp_on);
+        stage.stop();
+    }
+
+    #[test]
+    fn the_record_is_a_way_through_the_song() {
+        let stage = Stage::new();
+        stage
+            .board
+            .store
+            .change(|settings| settings.lyrics.on = true);
+        let playing = |position| {
+            let mut readings = reading("One", PlayState::Playing, &Art::None);
+            let snapshot = &mut readings[0].snapshot;
+            snapshot.position = Duration::from_secs(position);
+            snapshot.track.as_mut().expect("a track").duration = Duration::from_secs(200);
+            readings
+        };
+        let track = playing(0)[0].snapshot.track.clone().expect("a track");
+        stage.say(playing(60));
+        stage.wait_for(|state| state.title == "One");
+        let song = Song::parse("[00:10.00]paper lanterns\n[00:30.00]drifting\n[01:59.00]home");
+        let lyrics = Message::Lyrics(track, Ok(song));
+        let send = |message| stage.messages.send(message).expect("sent");
+        send(lyrics);
+        let line = |state: &State| state.lyrics.as_ref().map(|verse| verse.line.clone());
+        stage.wait_for(|state| line(state).as_deref() == Some("drifting"));
+
+        // Back to about 0:15. The room shows where that is before anything is asked of the player.
+        send(Message::Deed(Deed::Spin(-1.0)));
+        send(Message::Deed(Deed::Spin(-2.0)));
+        let state = stage.wait_for(|state| state.turned == Some(-3.0));
+        assert_eq!(state.note.as_deref(), Some("0:15 / 3:20"));
+        assert_eq!(line(&state).as_deref(), Some("paper lanterns"));
+        assert!(stage.commands.lock().expect("commands").is_empty());
+
+        // The player is slow to follow, which does not show.
+        send(Message::Deed(Deed::LetGo));
+        let state = stage.wait_for(|state| state.turned.is_none());
+        assert_eq!(state.note, None);
+        stage.say(playing(61));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(line(&stage.room.get()).as_deref(), Some("paper lanterns"));
+        let told = stage.commands.lock().expect("commands").clone();
+        let [Command::SeekTo(to)] = told[..] else {
+            panic!("{told:?}");
+        };
+        let off = to.abs_diff(Duration::from_secs(15));
+        assert!(off < Duration::from_secs(2), "{to:?}");
+        // Somebody moves it elsewhere, and after a while that counts.
+        stage.say(playing(120));
+        stage.wait_for(|state| line(state).as_deref() == Some("home"));
         stage.stop();
     }
 

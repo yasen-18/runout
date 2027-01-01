@@ -189,13 +189,18 @@ impl Worker {
         let Some(exe) = &self.found_exe else {
             return;
         };
-        let word = match command {
-            Command::PlayPause => "play-pause",
-            Command::Next => "next",
-            Command::Previous => "previous",
+        let seconds;
+        let words: &[&str] = match command {
+            Command::PlayPause => &["play-pause"],
+            Command::Next => &["next"],
+            Command::Previous => &["previous"],
+            Command::SeekTo(position) => {
+                seconds = position.as_secs_f64().round().to_string();
+                &["seek-to", &seconds]
+            }
         };
-        if let Err(error) = run::run(exe, &[word], CALL_TIMEOUT, &self.stop) {
-            let problem = format!("Spotifast did not take {word}: {error}");
+        if let Err(error) = run::run(exe, words, CALL_TIMEOUT, &self.stop) {
+            let problem = format!("Spotifast did not take {}: {error}", words[0]);
             let _ = self.events.send(Event::Problem(problem));
         }
     }

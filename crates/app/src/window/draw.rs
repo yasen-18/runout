@@ -57,9 +57,9 @@ pub const NETWORK_TEXT: &str = "Runout goes online to fetch a cover, and only wh
     gives its web address instead of the picture. With lyrics on, it also sends the song's title, \
     artist, album and length to lrclib.net. Nothing about you is collected or sent.";
 
-const CONTROLS_TEXT: &str = "Turn the knob to change the volume, by dragging or with the wheel. \
-    Click the record to play or pause, the cover for the next song, the stack for the one before, \
-    and the lamp for its light.";
+const CONTROLS_TEXT: &str = "Turn the knob to change the volume. Spin the record to move through \
+    the song, or click it to play or pause. Click the cover for the next song, the stack for the one \
+    before, and the lamp for its light.";
 
 /// Everything the window shows.
 #[derive(Clone, PartialEq)]

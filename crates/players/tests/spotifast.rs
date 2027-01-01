@@ -106,12 +106,20 @@ fn commands_arrive_in_order_and_show_at_once() {
         assert!(source.command(&SourceId::Spotifast, command));
     }
     wait_for(PlayState::Playing);
+    let to = Duration::from_millis(92_600);
+    assert!(source.command(&SourceId::Spotifast, Command::SeekTo(to)));
+    let asked = Instant::now();
+    while source.readings()[0].snapshot.position != Duration::from_secs(93) {
+        assert!(asked.elapsed() < PLENTY, "never went there");
+        thread::sleep(Duration::from_millis(10));
+    }
     let calls = fake.calls();
     let words = calls.iter().map(|(what, _)| what.as_str());
     let words: Vec<_> = words
         .filter(|what| !["start", "end"].contains(what))
         .collect();
-    assert_eq!(words, ["play-pause", "next", "previous", "play-pause"]);
+    let wanted = ["play-pause", "next", "previous", "play-pause", "seek-to:93"];
+    assert_eq!(words, wanted);
 }
 
 #[test]

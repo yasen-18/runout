@@ -98,8 +98,11 @@ fn ticks(count: i64) -> Duration {
 
 pub fn ticks_since_1601(time: SystemTime) -> i64 {
     let since_1970 = time.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let ticks = i64::try_from(since_1970.as_nanos() / 100).unwrap_or(i64::MAX);
-    ticks.saturating_add(TICKS_FROM_1601_TO_1970)
+    to_ticks(since_1970).saturating_add(TICKS_FROM_1601_TO_1970)
+}
+
+pub fn to_ticks(time: Duration) -> i64 {
+    i64::try_from(time.as_nanos() / 100).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
