@@ -74,15 +74,20 @@ fn load(art: &Art, cancelled: &AtomicBool) -> Result<Picture, Failure> {
     match art {
         Art::None => Err(Failure::Permanent("no cover".into())),
         Art::Embedded(file) => decode(file),
-        Art::Branded(file) => decode(file).map(|picture| picture.without_ground()),
+        Art::Branded(file) => {
+            runout_scene::image::decode_branded(file, LONGEST_SIDE).map_err(unreadable)
+        }
         Art::LocalFile(path) => decode(&read(path)?),
         Art::Web(address) => decode(&web::get(address, cancelled)?),
     }
 }
 
 fn decode(file: &[u8]) -> Result<Picture, Failure> {
-    runout_scene::image::decode(file, LONGEST_SIDE)
-        .map_err(|error| Failure::Permanent(format!("cannot read the picture: {error}")))
+    runout_scene::image::decode(file, LONGEST_SIDE).map_err(unreadable)
+}
+
+fn unreadable(error: runout_scene::Error) -> Failure {
+    Failure::Permanent(format!("cannot read the picture: {error}"))
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, Failure> {

@@ -32,6 +32,25 @@ impl WindowFacts {
     }
 }
 
+/// Some programs lay a desktop of their own over the real one, and then that gets the clicks: a
+/// see-through window as large as the monitor, with nothing but the desktop under it. `below` are
+/// the windows under it at the place in question, from top to bottom.
+pub fn stands_for_desktop(
+    window: &WindowFacts,
+    always_on_top: bool,
+    monitor: Rect,
+    mut below: impl Iterator<Item = WindowFacts>,
+) -> bool {
+    // What lies over all other windows as well is a tool for screenshots or the like.
+    window.see_through
+        && !window.ours
+        && !always_on_top
+        && window.frame.contains(&monitor)
+        && below
+            .find(|window| !window.minimised && !window.cloaked && !window.click_through)
+            .is_some_and(|window| window.desktop)
+}
+
 /// True when no pixel of `monitor` is left uncovered. A single exposed pixel counts as visible.
 pub fn is_covered(monitor: Rect, windows: &[WindowFacts]) -> bool {
     let blockers: Vec<Rect> = windows
@@ -95,6 +114,45 @@ mod tests {
         let windows = [window(Rect::new(-1930, -10, 5, 1090))];
         assert!(is_covered(left, &windows));
         assert!(!is_covered(SCREEN, &windows));
+    }
+
+    #[test]
+    fn a_desktop_laid_over_the_real_one_stands_for_it() {
+        let see_through = WindowFacts {
+            see_through: true,
+            ..window(SCREEN)
+        };
+        let desktop = WindowFacts {
+            desktop: true,
+            ..window(SCREEN)
+        };
+        let judge = |facts: &WindowFacts, on_top, below: &[WindowFacts]| {
+            stands_for_desktop(facts, on_top, SCREEN, below.iter().copied())
+        };
+        assert!(judge(&see_through, false, &[desktop]));
+        // What nobody sees may lie between them.
+        let unseen = [
+            WindowFacts {
+                minimised: true,
+                ..window(SCREEN)
+            },
+            WindowFacts {
+                cloaked: true,
+                ..window(SCREEN)
+            },
+            desktop,
+        ];
+        assert!(judge(&see_through, false, &unseen));
+
+        assert!(!judge(&see_through, true, &[desktop]));
+        assert!(!judge(&see_through, false, &[window(SCREEN), desktop]));
+        assert!(!judge(&see_through, false, &[]));
+        assert!(!judge(&window(SCREEN), false, &[desktop]));
+        let small = WindowFacts {
+            frame: Rect::new(0, 40, 1920, 1200),
+            ..see_through
+        };
+        assert!(!judge(&small, false, &[desktop]));
     }
 
     #[test]

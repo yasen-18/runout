@@ -17,6 +17,10 @@ The four bytes of each pixel are one u32 in the shared-exponent format RGB9E5 (`
 
 The covers, the label and the picture on the wall are plain white paper, so the layers hold the light that falls on them. The main files are 2560x1440.
 
+## `knob.bin`
+
+Like `room.bin`, but only for `knob_area`, and with the top of the volume knob covered in the paint of its mark. `room.bin` shows the knob without a mark. Runout draws the mark by taking this light along a line across the knob, turned to where the volume stands. A folder without `knob.bin` works too, but then has no mark.
+
 ## `masks.png`
 
 8-bit RGBA, the same size as `room.bin`. Do not premultiply.
@@ -35,9 +39,11 @@ The light on the edges stays as rendered: a pixel that is 30% paper holds 30% of
 ## `scene.json`
 
 - `size` and `layers`: size of the pictures and the names of the layers.
-- `quads`: the four corners of `cover`, `label`, `picture` and `recent0` to `recent4`, in the order top left, top right, bottom right, bottom left as seen on the upright art. They are shares of the picture's size and can lie outside 0 to 1. The label's quad is the square around its circle.
+- `quads`: the four corners of `cover`, `label`, `knob`, `picture` and `recent0` to `recent4`, in the order top left, top right, bottom right, bottom left as seen on the upright art. They are shares of the picture's size and can lie outside 0 to 1. The quads of the label and the knob are the squares around their circles.
+- `touch`: the outlines of the things that can be clicked, `knob`, `start`, `record` and `lamp`, each as a list of points in the same shares. A scene only has those that are in it.
 - `bulb`: `centre` as shares of the picture's size, and `radius` as a share of its height.
 - `exposure`: in stops. The light times 2^exposure goes into the tone curve.
+- `knob_area`: x, y, width and height, in pixels of `room.bin`, of the part that `knob.bin` is for.
 - `stack_area`: x, y, width and height, in pixels of `room.bin`, of the part that changes with the number of covers in the stack.
 
 ## `tone.bin`

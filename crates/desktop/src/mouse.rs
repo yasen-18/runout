@@ -4,32 +4,49 @@
 //! know of them. Windows waits for the answer before it moves the pointer. That is why watching has
 //! a thread of its own, happens only while it is asked for, and must decide at once.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Accessibility::{AccessibleObjectFromPoint, ROLE_SYSTEM_LISTITEM};
+use windows::Win32::UI::Accessibility::{
+    AccessibleObjectFromPoint, HWINEVENTHOOK, ROLE_SYSTEM_LISTITEM, SetWinEventHook, UnhookWinEvent,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GA_ROOT, GUI_INMENUMODE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO,
-    GetAncestor, GetGUIThreadInfo, GetMessageW, HC_ACTION, HHOOK, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-    PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WindowFromPoint,
+    CallNextHookEx, EVENT_SYSTEM_DESKTOPSWITCH, GA_ROOT, GUI_INMENUMODE, GUI_POPUPMENUMODE,
+    GUI_SYSTEMMENUMODE, GUITHREADINFO, GW_HWNDNEXT, GWL_EXSTYLE, GetAncestor, GetCursorPos,
+    GetGUIThreadInfo, GetMessageW, GetWindow, GetWindowLongPtrW, HC_ACTION, HHOOK, IsWindowVisible,
+    MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WS_EX_LAYERED, WS_EX_TOPMOST, WindowFromPoint,
 };
 
+use crate::coverage::stands_for_desktop;
+use crate::geometry::Rect;
 use crate::log::log;
 use crate::tree::{PROGMAN, WORKER};
+use crate::watch::facts;
 use crate::win;
 
 /// What the wheel reports for one notch.
 const NOTCH: f32 = 120.0;
 /// Starts or ends watching, by whether the number with it is 1 or 0.
 const WM_WATCH: u32 = WM_APP;
+/// Asks to be told once more where the pointer is.
+const WM_AGAIN: u32 = WM_APP + 1;
+/// For how long a window under the pointer is not judged again. Looking at all windows below it
+/// takes too long for every movement.
+const JUDGED_FOR: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -54,7 +71,8 @@ pub struct Event {
 type Feel = dyn FnMut(Event) -> bool + Send;
 
 pub struct Mouse {
-    thread_id: u32,
+    /// 0 once it has ended, as Windows may then give the number to another thread.
+    thread_id: Arc<AtomicU32>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -81,25 +99,35 @@ impl Mouse {
             .recv()
             .map_err(|_| std::io::Error::other("the mouse thread ended"))?;
         Ok(Self {
-            thread_id,
+            thread_id: Arc::new(AtomicU32::new(thread_id)),
             thread: Some(thread),
         })
     }
 
-    /// Cheap to call again with the same answer.
+    /// Call it again now and then while watching, also with the same answer. That is cheap, and is
+    /// how a hook is noticed that Windows has dropped.
     pub fn watch(&self, on: bool) {
-        self.post(WM_WATCH, usize::from(on));
+        post(&self.thread_id, WM_WATCH, usize::from(on));
     }
 
-    fn post(&self, message: u32, number: usize) {
-        // SAFETY: carries a number only. The thread runs until `drop`, so the id is still its own.
-        let _ = unsafe { PostThreadMessageW(self.thread_id, message, WPARAM(number), LPARAM(0)) };
+    /// Reports the pointer where it is as if it had just moved there, if it is being watched. For
+    /// when something else has changed. Works on any thread and does not wait.
+    pub fn again(&self) -> impl Fn() + Send + 'static {
+        let thread_id = self.thread_id.clone();
+        move || post(&thread_id, WM_AGAIN, 0)
     }
+}
+
+fn post(thread_id: &AtomicU32, message: u32, number: usize) {
+    let id = thread_id.load(Ordering::SeqCst);
+    // SAFETY: carries a number only. No thread has the id 0.
+    let _ = unsafe { PostThreadMessageW(id, message, WPARAM(number), LPARAM(0)) };
 }
 
 impl Drop for Mouse {
     fn drop(&mut self) {
-        self.post(WM_QUIT, 0);
+        post(&self.thread_id, WM_QUIT, 0);
+        self.thread_id.store(0, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -109,47 +137,124 @@ impl Drop for Mouse {
 thread_local! {
     /// A hook's procedure gets no pointer of ours.
     static FEEL: RefCell<Option<Box<Feel>>> = const { RefCell::new(None) };
+    /// How often Windows has called the procedure.
+    static CALLS: Cell<u32> = const { Cell::new(0) };
+    /// The window last judged by `is_laid_over_desktop`, when that was, and the outcome.
+    static JUDGED: Cell<Option<(HWND, Instant, bool)>> = const { Cell::new(None) };
 }
 
-struct Hook(HHOOK);
+struct Hook {
+    mouse: HHOOK,
+    /// For the switch to the desktop of password prompts and the like. What happens there is not
+    /// reported, not even that the button was let go.
+    desktops: HWINEVENTHOOK,
+    pulse: Pulse,
+}
 
 impl Hook {
     fn install() -> windows::core::Result<Self> {
-        // SAFETY: the procedure lives as long as the program, and runs on this thread, which handles
-        // messages for as long as the hook exists.
-        unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(procedure), None, 0) }.map(Self)
+        // SAFETY: the procedures live as long as the program, and run on this thread, which handles
+        // messages for as long as the hooks exist.
+        unsafe {
+            let switch = EVENT_SYSTEM_DESKTOPSWITCH;
+            let out = WINEVENT_OUTOFCONTEXT;
+            Ok(Self {
+                mouse: SetWindowsHookExW(WH_MOUSE_LL, Some(procedure), None, 0)?,
+                desktops: SetWinEventHook(switch, switch, None, Some(desktop_switched), 0, 0, out),
+                pulse: Pulse::default(),
+            })
+        }
     }
 }
 
 impl Drop for Hook {
     fn drop(&mut self) {
         // SAFETY: made by this thread and removed once.
-        let _ = unsafe { UnhookWindowsHookEx(self.0) };
-        feel(Event {
-            kind: Kind::Gone,
-            x: 0,
-            y: 0,
-        });
+        unsafe {
+            let _ = UnhookWindowsHookEx(self.mouse);
+            let _ = UnhookWinEvent(self.desktops);
+        }
+        feel(GONE);
     }
 }
 
+const GONE: Event = Event {
+    kind: Kind::Gone,
+    x: 0,
+    y: 0,
+};
+
+/// Windows drops a hook that answers too late, and does not tell.
+#[derive(Default)]
+struct Pulse {
+    last: Option<(u32, (i32, i32))>,
+    silent: u32,
+}
+
+impl Pulse {
+    /// Whether the pointer has moved twice since the looks before without the hook being called.
+    /// Once can be a program that puts the pointer somewhere.
+    fn has_stopped(&mut self, calls: u32, pointer: (i32, i32)) -> bool {
+        let last = self.last.replace((calls, pointer));
+        let is_silent = last.is_some_and(|(then, there)| then == calls && there != pointer);
+        self.silent = if is_silent { self.silent + 1 } else { 0 };
+        self.silent >= 2
+    }
+}
+
+fn pointer() -> Option<(i32, i32)> {
+    let mut at = POINT::default();
+    // SAFETY: a valid out-parameter. Fails while another desktop is shown.
+    unsafe { GetCursorPos(&mut at) }.ok()?;
+    Some((at.x, at.y))
+}
+
+fn install() -> Option<Hook> {
+    Hook::install()
+        .inspect_err(|error| log!("cannot watch the mouse: {error}"))
+        .ok()
+}
+
 fn listen() {
-    let mut hook = None;
+    let mut hook: Option<Hook> = None;
     let mut message = MSG::default();
     // SAFETY: a valid out-parameter; 0 means WM_QUIT and -1 an error.
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
-        if message.message != WM_WATCH || !message.hwnd.is_invalid() {
+        if !message.hwnd.is_invalid() {
             continue;
         }
-        match (message.wParam.0 == 1, &hook) {
-            (true, None) => match Hook::install() {
-                Ok(new) => hook = Some(new),
-                Err(error) => log!("cannot watch the mouse: {error}"),
-            },
-            (false, Some(_)) => hook = None,
+        match (message.message, message.wParam.0 == 1, &mut hook) {
+            (WM_WATCH, true, None) => hook = install(),
+            (WM_WATCH, true, Some(present)) => {
+                let stopped = |at| present.pulse.has_stopped(CALLS.get(), at);
+                if pointer().is_some_and(stopped) {
+                    log!("Windows has dropped the mouse hook, making a new one");
+                    drop(hook.take());
+                    hook = install();
+                }
+            }
+            (WM_WATCH, false, Some(_)) => hook = None,
+            (WM_AGAIN, _, Some(_)) => {
+                if let Some((x, y)) = pointer() {
+                    let kind = Kind::Move;
+                    feel(Event { kind, x, y });
+                }
+            }
             _ => {}
         }
     }
+}
+
+unsafe extern "system" fn desktop_switched(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    feel(GONE);
 }
 
 fn feel(event: Event) -> bool {
@@ -167,6 +272,7 @@ fn feel(event: Event) -> bool {
 }
 
 unsafe extern "system" fn procedure(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
+    CALLS.set(CALLS.get().wrapping_add(1));
     if code == HC_ACTION as i32 {
         // SAFETY: for this code `data` points at the structure during the call.
         let info = unsafe { &*(data.0 as *const MSLLHOOKSTRUCT) };
@@ -197,7 +303,7 @@ pub enum Ground {
     WithIcons,
 }
 
-/// What the desktop is like at this place. `None` if a window lies over it, or if a menu is open and
+/// What the desktop is like at this place. `None` if a real window lies over it, or if a menu is open and
 /// a click would only close that. Asks nobody, so it is quick.
 pub fn desktop_at(x: i32, y: i32) -> Option<Ground> {
     let mut input = GUITHREADINFO {
@@ -212,16 +318,65 @@ pub fn desktop_at(x: i32, y: i32) -> Option<Ground> {
         let menu = asked && (input.flags & menus).0 != 0;
         (window, GetAncestor(window, GA_ROOT), menu)
     };
-    let root = win::class_name(root);
-    if menu || (root != PROGMAN && root != WORKER) {
+    if menu {
         return None;
     }
-    // Windows hides this list while the user has icons switched off.
-    Some(if win::class_name(window) == "SysListView32" {
-        Ground::WithIcons
-    } else {
-        Ground::Bare
-    })
+    let class = win::class_name(root);
+    if class != PROGMAN && class != WORKER {
+        // It may show icons of its own.
+        let known = JUDGED.get();
+        let known =
+            known.filter(|(window, when, _)| *window == root && when.elapsed() < JUDGED_FOR);
+        let is_desktop = known.map_or_else(|| is_laid_over_desktop(root, x, y), |known| known.2);
+        if known.is_none() {
+            JUDGED.set(Some((root, Instant::now(), is_desktop)));
+        }
+        return is_desktop.then_some(Ground::WithIcons);
+    }
+    ground_of(&win::class_name(window))
+}
+
+/// By the class of the window of the desktop that is hit.
+fn ground_of(class: &str) -> Option<Ground> {
+    match class {
+        // Windows hides this list while the user has icons switched off.
+        "SysListView32" => Some(Ground::WithIcons),
+        "SHELLDLL_DefView" | PROGMAN | WORKER => Some(Ground::Bare),
+        // The name of an icon that is being changed, or something that another program put there.
+        _ => None,
+    }
+}
+
+fn is_laid_over_desktop(window: HWND, x: i32, y: i32) -> bool {
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries; `monitor` has its size filled in. A stale handle gives zero.
+    let style = unsafe {
+        let here = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let _ = GetMonitorInfoW(here, &mut monitor);
+        GetWindowLongPtrW(window, GWL_EXSTYLE) as u32
+    };
+    // Nearly every window ends here.
+    if style & WS_EX_LAYERED.0 == 0 {
+        return false;
+    }
+    let place = Rect::new(x, y, x + 1, y + 1);
+    // SAFETY: plain queries; a stale handle ends the walk.
+    let next = |window: &HWND| unsafe { GetWindow(*window, GW_HWNDNEXT) }.ok();
+    let below = std::iter::successors(next(&window), next)
+        // SAFETY: as above.
+        .filter(|window| unsafe { IsWindowVisible(*window) }.as_bool())
+        .map(facts)
+        .filter(|facts| facts.frame.contains(&place));
+    let always_on_top = style & WS_EX_TOPMOST.0 != 0;
+    stands_for_desktop(
+        &facts(window),
+        always_on_top,
+        monitor.rcMonitor.into(),
+        below,
+    )
 }
 
 /// Whether the desktop has an icon at this place. Asks Explorer, which can take long, and needs COM
@@ -243,7 +398,6 @@ pub fn is_icon(x: i32, y: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn it_ends_when_dropped_and_says_when_it_stops_looking() {
@@ -273,12 +427,37 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_hook_is_noticed() {
+        let mut pulse = Pulse::default();
+        assert!(!pulse.has_stopped(5, (0, 0)));
+        // Resting, moving and being put somewhere by a program are all fine.
+        assert!(!pulse.has_stopped(5, (0, 0)));
+        assert!(!pulse.has_stopped(9, (4, 0)));
+        assert!(!pulse.has_stopped(9, (100, 0)));
+        assert!(!pulse.has_stopped(9, (100, 0)));
+        assert!(!pulse.has_stopped(9, (101, 0)));
+        assert!(pulse.has_stopped(9, (102, 0)));
+    }
+
+    #[test]
+    fn only_the_desktop_itself_is_ground() {
+        assert_eq!(ground_of("SysListView32"), Some(Ground::WithIcons));
+        for class in ["SHELLDLL_DefView", "Progman", "WorkerW"] {
+            assert_eq!(ground_of(class), Some(Ground::Bare));
+        }
+        for class in ["Edit", "SomeWidget", ""] {
+            assert_eq!(ground_of(class), None);
+        }
+    }
+
+    #[test]
     fn asking_about_the_desktop_is_quick() {
         let begun = Instant::now();
         for i in 0..200 {
             let _ = desktop_at(i * 7, i * 5);
         }
         let each = begun.elapsed() / 200;
+        println!("{each:?} each");
         assert!(each < Duration::from_millis(1), "{each:?}");
     }
 }

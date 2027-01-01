@@ -20,6 +20,8 @@ It installs for you only and needs no administrator. Remove it like any other ap
 |---|---|
 | ![The same room in daylight, with sun through the blinds](docs/images/day.jpg) | ![A classic silver turntable seen from above](docs/images/turntable.jpg) |
 
+Runout can switch between daylight and evening by itself, when the sun rises and sets where you are. It works that out from your clock, time zone and Windows region, without going online. Choose **By time of day** in the settings. New installations start with it.
+
 Both rooms come in three views: wide, middle and close.
 
 | Middle | Close |
@@ -31,6 +33,20 @@ You can also hide the background, so the record player stands in front of your o
 ![The record player without the room, in front of a plain wallpaper](docs/images/no-background.jpg)
 
 The covers and lyrics in these pictures are made up.
+
+## Controls
+
+The things on the desktop work:
+
+| Do this | And this happens |
+|---|---|
+| Drag the knob on the record player, or turn the mouse wheel over it | The volume of Windows changes. The knob also follows when you change the volume elsewhere. |
+| Click the record, or the start button of the silver turntable | Play or pause |
+| Click the cover on the stand | Next song |
+| Click the stack of covers | Previous song |
+| Click the lamp | Its light goes off or on |
+
+Desktop icons come first: where an icon lies over one of these, you get the icon. You can switch all of this off in the settings, with **Click and turn things on the desktop**.
 
 ## Lyrics
 
@@ -68,10 +84,11 @@ The lyrics come from [LRCLIB](https://lrclib.net), a free collection that needs 
 
 Runout picks the player by itself, or you can choose one in the settings:
 
+- **Spotify**, its own app for Windows. Spotify in a browser does not show up.
 - **Spotifast**, a desktop music player, read through its `now-playing` command. You don't need it if you use another player.
 - **Windows media**: other apps that tell Windows what they are playing. Web browsers are left out, so that videos don't take over the record. Music played in a browser tab does not show up.
 
-It needs no account, login or API key.
+Runout itself needs no account, login or API key.
 
 ## Privacy
 
@@ -79,6 +96,8 @@ No telemetry. Runout goes online for two things only:
 
 - To fetch a cover, when the player gives a web address instead of the picture.
 - To look up lyrics, if you turn them on. It then sends the song's title, artist, album and length to lrclib.net.
+
+For the controls, Runout watches the mouse while the desktop can be seen. It only looks at whether the pointer is on one of the things in the room. Nothing about it is saved or sent, and it does not watch while windows cover the desktop or while the controls are off.
 
 ## Performance
 
@@ -119,9 +138,9 @@ If Inno Setup is installed for all users, its folder is `C:\Program Files (x86)\
 
 | Folder | What is in it |
 |---|---|
-| `crates/app` | The app itself: settings window, tray icon, covers, lyrics |
-| `crates/desktop` | The window behind the desktop icons |
-| `crates/players` | Reads Spotifast and Windows media sessions |
+| `crates/app` | The app itself: settings window, tray icon, covers, lyrics, volume |
+| `crates/desktop` | The window behind the desktop icons, and the mouse on the desktop |
+| `crates/players` | Reads and controls Spotify, Spotifast and Windows media sessions |
 | `crates/scene` | Draws the rooms, using `wgpu` on DirectX 12 |
 | `art` | Python scripts that build and render the rooms in Blender |
 | `assets` | The rendered rooms, with their [file formats](assets/FORMATS.md) |

@@ -262,7 +262,10 @@ impl Worker {
 
     /// The player announces what came of it like any other change.
     fn pass_on(&self, sessions: &[Watched], player: &SourceId, command: Command) {
-        let Some(watched) = sessions.iter().find(|session| session.source == *player) else {
+        // One app can have several, and then the one that plays is shown.
+        let own = sessions.iter().filter(|session| session.source == *player);
+        let state = |session: &&Watched| session.snapshot.as_ref().map(|now| now.state);
+        let Some(watched) = own.min_by_key(|session| rank(state(session))) else {
             return;
         };
         let session = &watched.handlers.session;
@@ -314,6 +317,15 @@ impl Worker {
 
     fn report(&self, what: &str, error: &Error) {
         let _ = self.events.send(Event::Problem(format!("{what}: {error}")));
+    }
+}
+
+/// The lowest is the one that `select` shows.
+fn rank(state: Option<PlayState>) -> u8 {
+    match state {
+        Some(PlayState::Playing) => 0,
+        Some(PlayState::Paused) => 1,
+        _ => 2,
     }
 }
 

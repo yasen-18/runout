@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use glam::DVec2;
 
-use crate::geometry::Fit;
+use crate::geometry::{Fit, Quad};
 use crate::room::Room;
 use crate::state::{Framing, Look};
 
@@ -43,7 +43,11 @@ impl Map {
         };
         let named = NAMES.iter().filter_map(|(name, thing)| {
             let (_, outline) = room.touch.iter().find(|(known, _)| known == name)?;
-            Some((*thing, outline.clone()))
+            let outline = match (thing, &room.knob) {
+                (Thing::Knob, Some(top)) => whole_knob(outline, top),
+                _ => outline.clone(),
+            };
+            Some((*thing, outline))
         });
         let cover = room.cover.map(|quad| (Thing::Cover, quad.to_vec()));
         // The topmost is asked first.
@@ -79,6 +83,10 @@ impl Map {
         }
     }
 
+    pub(crate) fn has(&self, thing: Thing) -> bool {
+        self.things.iter().any(|(known, _)| *known == thing)
+    }
+
     /// What is at this place while `records` lie in the stack.
     pub fn at(&self, x: f64, y: f64, records: usize) -> Option<Thing> {
         let at = DVec2::new(x, y);
@@ -104,6 +112,46 @@ fn stays(thing: Thing, framing: Framing) -> bool {
         (Framing::Mid, thing) => !matches!(thing, Thing::Sleeve(_)),
         (Framing::Close, _) => false,
     }
+}
+
+/// `ring` goes around the knob a little over the middle of its height. The top, which has the mark,
+/// and the foot stick out from that.
+fn whole_knob(ring: &[DVec2], top: &Quad) -> Vec<DVec2> {
+    let box_of = |points: &[DVec2]| {
+        let low = points.iter().fold(DVec2::INFINITY, |a, b| a.min(*b));
+        let high = points.iter().fold(DVec2::NEG_INFINITY, |a, b| a.max(*b));
+        ((low + high) / 2.0, (high - low) / 2.0)
+    };
+    let (middle, half) = box_of(top);
+    let down = box_of(ring).0 - middle;
+    let top = (0..24).map(|i| {
+        let (sin, cos) = f64::from(i * 15).to_radians().sin_cos();
+        middle + half * DVec2::new(cos, sin)
+    });
+    let foot = ring.iter().map(|at| *at + down);
+    hull(ring.iter().copied().chain(foot).chain(top).collect())
+}
+
+/// The line that a rubber band around these points would take.
+fn hull(mut points: Vec<DVec2>) -> Vec<DVec2> {
+    fn side(points: impl Iterator<Item = DVec2>) -> Vec<DVec2> {
+        let mut side: Vec<DVec2> = Vec::new();
+        for point in points {
+            while let [.., a, b] = side[..]
+                && (b - a).perp_dot(point - b) <= 0.0
+            {
+                side.pop();
+            }
+            side.push(point);
+        }
+        // The other side begins with it.
+        side.pop();
+        side
+    }
+    points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    let mut outline = side(points.iter().copied());
+    outline.extend(side(points.iter().rev().copied()));
+    outline
 }
 
 /// Counts how often a line to the right crosses the outline.
@@ -210,6 +258,37 @@ mod tests {
         for (dx, dy, angle) in [(0.0, -1.0, 0.0), (1.0, 0.0, 90.0), (-1.0, 0.0, -90.0)] {
             let got = map.around_knob(x + 500.0 * dx, y + 500.0 * dy);
             assert!((got.expect("far enough") - angle).abs() < 1e-6, "{dx} {dy}");
+        }
+    }
+
+    #[test]
+    fn the_whole_knob_can_be_grabbed() {
+        // As in the evening room: the top is higher up than the ring that scene.json has.
+        let round = |x: f64, y: f64, half: (f64, f64)| -> Vec<DVec2> {
+            let angles = (0..24).map(|i| f64::from(i * 15).to_radians());
+            angles
+                .map(|angle| DVec2::new(x + half.0 * angle.cos(), y + half.1 * angle.sin()))
+                .collect()
+        };
+        let ring = round(1513.0, 975.0, (37.0, 17.0));
+        let top = [(1486, 950), (1537, 950), (1542, 974), (1490, 974)];
+        let top = top.map(|(x, y)| DVec2::new(f64::from(x), f64::from(y)));
+        let knob = whole_knob(&ring, &top);
+        for (x, y) in [
+            (1513.0, 952.0),
+            (1513.0, 975.0),
+            (1513.0, 1003.0),
+            (1480.0, 985.0),
+        ] {
+            assert!(is_inside(DVec2::new(x, y), &knob), "{x} {y}");
+        }
+        for (x, y) in [
+            (1513.0, 946.0),
+            (1513.0, 1010.0),
+            (1470.0, 975.0),
+            (1480.0, 952.0),
+        ] {
+            assert!(!is_inside(DVec2::new(x, y), &knob), "{x} {y}");
         }
     }
 

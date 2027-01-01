@@ -11,9 +11,12 @@ use windows::core::PCWSTR;
 
 /// The sun's height in degrees when its upper edge touches the horizon.
 const SUNRISE: f64 = -0.833;
-/// How far, in degrees, the middle of a country may be from the middle of its time zone. Large
-/// countries have several zones, and then the zone says more.
+/// How far, in degrees, the middle of a country may be from the middle of its time zone. Further
+/// away the user is abroad, or in one of the country's islands.
 const SAME_ZONE: f64 = 20.0;
+/// Countries so wide that their zone, or the one that most people there live in, says more about the
+/// place than their middle.
+const WIDE: [&str; 9] = ["AU", "BR", "CA", "CN", "ID", "KZ", "MX", "RU", "US"];
 
 /// In degrees, positive to the north and east.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,14 +54,17 @@ fn height_of_sun(seconds: f64, place: Place) -> f64 {
 }
 
 fn here() -> Place {
-    guess(region(), zone())
+    let region = region();
+    let region = region.as_ref().map(|(name, place)| (name.as_str(), *place));
+    guess(region, zone())
 }
 
 /// `zone` is the longitude at which the clock without summer time is right.
-fn guess(region: Option<Place>, zone: f64) -> Place {
+fn guess(region: Option<(&str, Place)>, zone: f64) -> Place {
+    let is_near = |place: Place| (place.longitude - zone).abs() <= SAME_ZONE;
     match region {
-        Some(place) if (place.longitude - zone).abs() <= SAME_ZONE => place,
-        Some(place) => Place {
+        Some((name, place)) if !WIDE.contains(&name) && is_near(place) => place,
+        Some((_, place)) => Place {
             longitude: zone,
             ..place
         },
@@ -78,8 +84,8 @@ fn zone() -> f64 {
     -f64::from(zone.Bias + zone.StandardBias) / 4.0
 }
 
-/// The middle of the country or region that is set in Windows.
-fn region() -> Option<Place> {
+/// The country or region that is set in Windows, by its two letters, and its middle.
+fn region() -> Option<(String, Place)> {
     let mut name = [0u16; 16];
     // SAFETY: the buffer's length goes with it. The result is the length of the name, or 0.
     if unsafe { GetUserDefaultGeoName(&mut name) } <= 0 {
@@ -92,10 +98,12 @@ fn region() -> Option<Place> {
         let text = text.get(..usize::try_from(length).ok()?.checked_sub(1)?)?;
         String::from_utf16_lossy(text).trim().parse().ok()
     };
-    Some(Place {
+    let place = Place {
         latitude: ask(GEO_LATITUDE).filter(|value| value.abs() <= 90.0)?,
         longitude: ask(GEO_LONGITUDE).filter(|value| value.abs() <= 180.0)?,
-    })
+    };
+    let name = String::from_utf16_lossy(&name);
+    Some((name.trim_end_matches('\0').to_uppercase(), place))
 }
 
 #[cfg(test)]
@@ -169,10 +177,22 @@ mod tests {
 
     #[test]
     fn the_zone_decides_where_in_a_large_country() {
-        // Italy lies inside of its zone, which is centred on 15 degrees.
-        assert_eq!(guess(Some(ROME), 30.0), ROME);
-        // The middle of the United States, but the clock of Los Angeles.
-        assert_eq!(guess(Some(at(39.8, -98.6)), -120.0), at(39.8, -120.0));
+        // Italy lies inside of its zone, which is centred on 15 degrees, and Spain keeps the
+        // clock of Berlin.
+        assert_eq!(guess(Some(("IT", ROME)), 15.0), ROME);
+        assert_eq!(guess(Some(("ES", at(40.4, -3.6))), 15.0), at(40.4, -3.6));
+        // On a journey to New York.
+        assert_eq!(guess(Some(("IT", ROME)), -75.0), at(41.9, -75.0));
+        // Los Angeles, Sydney, Perth and Shanghai.
+        for (name, middle, zone) in [
+            ("US", at(39.8, -98.6), -120.0),
+            ("AU", at(-25.3, 133.8), 150.0),
+            ("AU", at(-25.3, 133.8), 120.0),
+            ("CN", at(35.9, 104.2), 120.0),
+        ] {
+            let place = at(middle.latitude, zone);
+            assert_eq!(guess(Some((name, middle)), zone), place, "{name}");
+        }
         assert_eq!(guess(None, 30.0), at(0.0, 30.0));
     }
 

@@ -2,9 +2,9 @@
 
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Foundation::{ERROR_NOT_FOUND, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
@@ -15,12 +15,13 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
-use windows::core::{PCWSTR, Result, implement};
+use windows::core::{Error, HRESULT, PCWSTR, Result, implement};
 
 use crate::log;
 
-/// Before asking again after Windows refused.
-const PAUSE: Duration = Duration::from_secs(30);
+/// Before asking again after Windows refused. Doubled each time, up to the longest.
+const FIRST_PAUSE: Duration = Duration::from_secs(2);
+const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Level {
@@ -109,7 +110,7 @@ fn run(inbox: &mpsc::Receiver<Order>, sender: &mpsc::Sender<Order>, tell: &dyn F
 /// False if it is time to stop.
 fn wait(inbox: &mpsc::Receiver<Order>) -> bool {
     loop {
-        match inbox.recv_timeout(PAUSE) {
+        match inbox.recv_timeout(LONGEST_PAUSE) {
             Ok(Order::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return false,
             Ok(_) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => return true,
@@ -124,37 +125,79 @@ fn follow(
     tell: &dyn Fn(f32),
 ) -> Result<()> {
     let devices = Devices::watch(sender)?;
-    loop {
-        // Without a device there is nothing to turn until one appears.
-        let output = Output::open(&devices.all, sender).ok();
-        if let Some(output) = &output {
-            tell(output.level()?.heard());
+    let mut pause = FIRST_PAUSE;
+    let mut logged: Option<HRESULT> = None;
+    let mut report = |error: &Error| {
+        if logged.replace(error.code()) != Some(error.code()) {
+            log::write(&format!("volume: {error}"));
         }
-        loop {
-            let Ok(first) = inbox.recv() else {
-                return Ok(());
-            };
-            let (mut by, mut new_device) = (0.0, false);
-            // Turning gives many orders at once; one answer to all is enough.
-            for order in std::iter::once(first).chain(inbox.try_iter()) {
-                match order {
-                    Order::Turn(more) => by += more,
-                    Order::Changed(level) => tell(level.heard()),
-                    Order::NewDevice => new_device = true,
-                    Order::Stop => return Ok(()),
-                }
+    };
+    loop {
+        let opened = Output::open(&devices.all, sender);
+        let opened = opened.and_then(|output| Ok((output.level()?, output)));
+        let (output, retry) = match opened {
+            Ok((level, output)) => {
+                pause = FIRST_PAUSE;
+                tell(level.heard());
+                (Some(output), None)
             }
-            if by != 0.0
-                && let Some(output) = &output
-            {
-                // A device that has just been unplugged refuses, and is about to be replaced.
-                let _ = output
-                    .level()
-                    .and_then(|level| output.set(level, level.turned(by)));
+            // There is nothing to turn until a device appears, and Windows tells of that.
+            Err(error) if error.code() == ERROR_NOT_FOUND.to_hresult() => (None, None),
+            Err(error) => {
+                report(&error);
+                let at = Instant::now() + pause;
+                pause = (pause * 2).min(LONGEST_PAUSE);
+                (None, Some(at))
             }
-            if new_device {
-                break;
+        };
+        match serve(inbox, output.as_ref(), retry, tell) {
+            End::Stop => return Ok(()),
+            End::OpenAgain(error) => error.iter().for_each(&mut report),
+        }
+    }
+}
+
+enum End {
+    Stop,
+    /// Because of a new device, or because this one no longer does what it is told.
+    OpenAgain(Option<Error>),
+}
+
+/// Carries out orders for as long as that is possible with this device.
+fn serve(
+    inbox: &mpsc::Receiver<Order>,
+    output: Option<&Output>,
+    retry: Option<Instant>,
+    tell: &dyn Fn(f32),
+) -> End {
+    loop {
+        let order = match retry {
+            Some(at) => inbox.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => inbox.recv().map_err(Into::into),
+        };
+        let first = match order {
+            Ok(order) => order,
+            Err(mpsc::RecvTimeoutError::Timeout) => return End::OpenAgain(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return End::Stop,
+        };
+        let (mut by, mut new_device) = (0.0, false);
+        // Turning gives many orders at once; one answer to all is enough.
+        for order in std::iter::once(first).chain(inbox.try_iter()) {
+            match order {
+                Order::Turn(more) => by += more,
+                Order::Changed(level) => tell(level.heard()),
+                Order::NewDevice => new_device = true,
+                Order::Stop => return End::Stop,
             }
+        }
+        if by != 0.0
+            && let Some(output) = output
+            && let Err(error) = output.turn(by)
+        {
+            return End::OpenAgain(Some(error));
+        }
+        if new_device {
+            return End::OpenAgain(None);
         }
     }
 }
@@ -213,6 +256,11 @@ impl Output {
                 muted: self.volume.GetMute()?.as_bool(),
             })
         }
+    }
+
+    fn turn(&self, by: f32) -> Result<()> {
+        let level = self.level()?;
+        self.set(level, level.turned(by))
     }
 
     fn set(&self, old: Level, new: Level) -> Result<()> {

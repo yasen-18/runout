@@ -17,6 +17,7 @@ pub const LABEL: [f64; 4] = [0.4, 0.4, 0.6, 0.7];
 pub const PICTURE: [f64; 4] = [0.4, -0.2, 0.6, 0.2];
 /// Its area is exactly this, so the mark has light of its own.
 pub const KNOB: [f64; 4] = [0.4, 0.75, 0.5, 0.95];
+pub const LAMP: [f64; 4] = [0.8, 0.2, 0.9, 0.4];
 pub const KNOB_AREA: [u32; 4] = [64, 72, 16, 20];
 pub fn recent(index: usize) -> [f64; 4] {
     let shift = index as f64 * 0.02;
@@ -239,13 +240,14 @@ pub fn folder(name: &str) -> Folder {
     quads.extend((0..5).map(|i| format!("\"recent{i}\":{}", corners(recent(i)))));
     let json = format!(
         "{{\"size\":[{},{}],\"layers\":[\"{}\"],\"exposure\":{EXPOSURE},\"quads\":{{{}}},\
-         \"knob_area\":{KNOB_AREA:?},\"touch\":{{\"knob\":{},\"record\":{}}},\"bulb\":{{\"centre\":[0.85,0.3],\"radius\":0.04}}}}",
+         \"knob_area\":{KNOB_AREA:?},\"touch\":{{\"knob\":{},\"record\":{},\"lamp\":{}}},\"bulb\":{{\"centre\":[0.85,0.3],\"radius\":0.04}}}}",
         SIZE.0,
         SIZE.1,
         LIGHTS.join("\",\""),
         quads.join(","),
         corners(KNOB),
-        corners(LABEL)
+        corners(LABEL),
+        corners(LAMP)
     );
     write("scene.json", json.as_bytes());
     folder

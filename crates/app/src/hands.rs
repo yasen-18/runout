@@ -3,6 +3,7 @@
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use runout_desktop::mouse::{self, Event, Ground, Kind, Mouse};
 use runout_scene::touch::Map;
@@ -15,10 +16,16 @@ const KNOB_DEGREES: f64 = 270.0;
 const NOTCH: f32 = 0.02;
 /// A hand that moves further than this, in pixels, does not click.
 const SLIP: i32 = 6;
-/// More in one movement means that the pointer jumped across the knob.
-const MOST_DEGREES: f64 = 90.0;
+/// More in one movement means that the pointer jumped across the knob. A hand turns it by a few
+/// degrees at a time, and nobody wants the music suddenly much louder.
+const MOST_DEGREES: f64 = 30.0;
 /// How far the pointer may be, in pixels, from where icons were last looked for.
 const SAME_PLACE: i32 = 4;
+/// After this time icons are looked for again, as a new file may have appeared. Until the answer is
+/// there the old one counts.
+const FRESH: Duration = Duration::from_secs(1);
+/// A click that had to wait longer for Explorer is forgotten. By then nobody expects it.
+const LATE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Deed {
@@ -147,8 +154,11 @@ impl Hand {
             }
             Held::Nothing => {}
         }
-        let on_knob = look().is_some_and(|spot| is_free_knob(&spot));
-        self.light(on_knob)
+        match look() {
+            // The answer is on its way, and then this is asked again.
+            Some(spot) if spot.thing == Thing::Knob && spot.icon.is_none() => None,
+            spot => self.light(spot.is_some_and(|spot| is_free_knob(&spot))),
+        }
     }
 
     fn light(&mut self, on: bool) -> Option<Deed> {
@@ -160,43 +170,52 @@ fn is_free_knob(spot: &Spot) -> bool {
     spot.thing == Thing::Knob && spot.icon == Some(false)
 }
 
-/// What Explorer last said about icons, and where that was.
-type Known = Arc<Mutex<Option<(i32, i32, bool)>>>;
+/// What Explorer last said about icons.
+#[derive(Clone, Copy)]
+struct Answer {
+    at: (i32, i32),
+    is_icon: bool,
+    when: Instant,
+}
 
-fn recall(known: &Known, x: i32, y: i32) -> Option<bool> {
-    let known = *known.lock().unwrap_or_else(PoisonError::into_inner);
-    let (there_x, there_y, icon) = known?;
-    let is_near = (x - there_x).abs().max((y - there_y).abs()) <= SAME_PLACE;
-    is_near.then_some(icon)
+#[derive(Clone, Default)]
+struct Known(Arc<Mutex<Option<Answer>>>);
+
+impl Known {
+    fn set(&self, answer: Option<Answer>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = answer;
+    }
+
+    fn near(&self, x: i32, y: i32) -> Option<Answer> {
+        let answer = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        answer.filter(|Answer { at, .. }| (x - at.0).abs().max((y - at.1).abs()) <= SAME_PLACE)
+    }
 }
 
 /// For the thread that may wait for Explorer.
 enum Task {
     LookForIcon(i32, i32),
-    Do(Deed, i32, i32),
+    Click(Deed, (i32, i32), Instant),
 }
 
 pub struct Hands {
-    // Dropped first: it holds the sender that keeps the other thread going.
+    // It holds the sender that keeps the other thread going.
     mouse: Option<Mouse>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Hands {
-    /// `turn` is called at once and must not wait. Everything else goes to `act`, on another thread.
+    /// `turn` and `act` must not wait. Clicks come from a thread of their own.
     /// Nothing happens before `watch`.
     pub fn start(
         screens: Screens,
         room: Handle,
         turn: impl Fn(f32) + Send + 'static,
-        act: impl Fn(Deed) + Send + 'static,
+        act: impl Fn(Deed) + Send + Clone + 'static,
     ) -> std::io::Result<Self> {
         let (tasks, inbox) = mpsc::channel();
         let known = Known::default();
-        let learnt = known.clone();
-        let thread = std::thread::Builder::new()
-            .name("hands".into())
-            .spawn(move || work(&inbox, &learnt, act))?;
+        let (learnt, act_on_click) = (known.clone(), act.clone());
         let mut hand = Hand::new();
         let mouse = Mouse::start(move |event| {
             let look = |x, y| {
@@ -204,11 +223,14 @@ impl Hands {
                 let thing = map.at(at.0, at.1, room.get().recent.len())?;
                 let icon = match mouse::desktop_at(x, y)? {
                     Ground::Bare => Some(false),
-                    Ground::WithIcons => recall(&known, x, y),
+                    Ground::WithIcons => {
+                        let answer = known.near(x, y);
+                        if answer.is_none_or(|answer| answer.when.elapsed() > FRESH) {
+                            let _ = tasks.send(Task::LookForIcon(x, y));
+                        }
+                        answer.map(|answer| answer.is_icon)
+                    }
                 };
-                if icon.is_none() {
-                    let _ = tasks.send(Task::LookForIcon(x, y));
-                }
                 Some(Spot {
                     thing,
                     map,
@@ -217,15 +239,24 @@ impl Hands {
                 })
             };
             let (keep, deed) = hand.feel(event, look);
+            if event.kind == Kind::Release && !keep {
+                // Explorer may put an icon down here, but gets to know of this only after us.
+                known.set(None);
+            }
             match deed {
                 Some(Deed::Turn(by)) => turn(by),
-                Some(deed) => {
-                    let _ = tasks.send(Task::Do(deed, event.x, event.y));
+                Some(deed @ Deed::Click(_)) => {
+                    let _ = tasks.send(Task::Click(deed, (event.x, event.y), Instant::now()));
                 }
+                Some(deed) => act(deed),
                 None => {}
             }
             keep
         })?;
+        let again = mouse.again();
+        let thread = std::thread::Builder::new()
+            .name("hands".into())
+            .spawn(move || work(&inbox, &learnt, act_on_click, again))?;
         Ok(Self {
             mouse: Some(mouse),
             thread: Some(thread),
@@ -248,35 +279,37 @@ impl Drop for Hands {
     }
 }
 
-fn work(inbox: &mpsc::Receiver<Task>, known: &Known, act: impl Fn(Deed)) {
+/// `again` has the hand look once more where the pointer is.
+fn work(inbox: &mpsc::Receiver<Task>, known: &Known, act: impl Fn(Deed), again: impl Fn()) {
     // SAFETY: undone below if it succeeded, on the same thread.
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let ask = |x, y| {
-        let icon = mouse::is_icon(x, y);
-        *known.lock().unwrap_or_else(PoisonError::into_inner) = Some((x, y, icon));
-        icon
-    };
     while let Ok(first) = inbox.recv() {
         // Only the last place matters, as the pointer has left the others.
         let mut place = None;
         for task in std::iter::once(first).chain(inbox.try_iter()) {
             match task {
                 Task::LookForIcon(x, y) => place = Some((x, y)),
-                Task::Do(deed @ Deed::Click(_), x, y) => {
-                    let is_icon = match mouse::desktop_at(x, y) {
-                        Some(Ground::Bare) => false,
-                        Some(Ground::WithIcons) => recall(known, x, y).unwrap_or_else(|| ask(x, y)),
-                        None => true,
+                Task::Click(deed, (x, y), when) => {
+                    let is_free = match mouse::desktop_at(x, y) {
+                        Some(Ground::Bare) => true,
+                        // What is known may be older than what was put down here.
+                        Some(Ground::WithIcons) => when.elapsed() < LATE && !mouse::is_icon(x, y),
+                        None => false,
                     };
-                    if !is_icon {
+                    if is_free && when.elapsed() < LATE {
                         act(deed);
                     }
                 }
-                Task::Do(deed, ..) => act(deed),
             }
         }
         if let Some((x, y)) = place {
-            ask(x, y);
+            let is_icon = mouse::is_icon(x, y);
+            known.set(Some(Answer {
+                at: (x, y),
+                is_icon,
+                when: Instant::now(),
+            }));
+            again();
         }
     }
     if com.is_ok() {
@@ -345,15 +378,31 @@ mod tests {
     fn the_knob_turns_with_the_hand() {
         let quarter = (90.0 / KNOB_DEGREES) as f32;
         let is_near = |a: f32, b: f32| (a - b).abs() < 1e-4;
-        assert!(is_near(turned(&[(0, -40), (28, -28), (40, 0)]), quarter));
-        assert!(is_near(turned(&[(40, 0), (28, -28), (0, -40)]), -quarter));
+        // Clockwise from the top, in steps of 15 degrees.
+        let around = |from: i32, to: i32, far: f64| -> Vec<(i32, i32)> {
+            let steps = (to - from).abs() / 15;
+            let angles = (0..=steps).map(|i| from + i * 15 * (to - from).signum());
+            let angles = angles.map(|angle| f64::from(angle).to_radians());
+            let place = |angle: f64| (far * angle.sin(), -far * angle.cos());
+            angles
+                .map(place)
+                .map(|(x, y)| (x.round() as i32, y.round() as i32))
+                .collect()
+        };
+        assert!(is_near(turned(&around(0, 90, 40.0)), quarter));
+        assert!(is_near(turned(&around(90, 0, 40.0)), -quarter));
         // Across the bottom, where the angle jumps from 180 to -180, and far outside of the knob.
-        assert!(is_near(turned(&[(28, 28), (0, 40), (-28, 28)]), quarter));
-        assert!(is_near(turned(&[(0, -40), (900, -900), (900, 0)]), quarter));
+        assert!(is_near(turned(&around(135, 225, 40.0)), quarter));
+        let mut far = vec![(0, -40)];
+        far.extend(around(0, 90, 900.0));
+        assert!(is_near(turned(&far), quarter));
         // Straight across the middle is no turn.
         let across: Vec<_> = (-40..=40).step_by(5).map(|x| (x, 0)).collect();
         assert!(is_near(turned(&across), 0.0));
         assert!(is_near(turned(&[(-40, 1), (40, 0)]), 0.0));
+        // A jerk past it does not make the music much louder.
+        let jerk = turned(&[(-20, -10), (20, -10), (20, 12), (-20, 12)]);
+        assert!(jerk.abs() < 0.12, "{jerk}");
     }
 
     #[test]
@@ -395,7 +444,7 @@ mod tests {
         // It stays lit while it is held.
         feel(&mut hand, Kind::Press, (KNOB.0, KNOB.1 - 40));
         let (_, deed) = feel(&mut hand, Kind::Move, (0, 0));
-        assert!(matches!(deed, Some(Deed::Turn(_))), "{deed:?}");
+        assert!(!matches!(deed, Some(Deed::Light(_))), "{deed:?}");
         feel(&mut hand, Kind::Release, (0, 0));
         assert_eq!(feel(&mut hand, Kind::Move, (0, 0)), light(false));
 
@@ -423,11 +472,33 @@ mod tests {
     }
 
     #[test]
+    fn the_light_waits_for_the_answer() {
+        let mut hand = Hand::new();
+        let (x, y) = KNOB;
+        let mut feel = |icon| {
+            let kind = Kind::Move;
+            let look = |x, y| spot(x, y, icon);
+            hand.feel(Event { kind, x, y }, look).1
+        };
+        assert_eq!(feel(None), None);
+        assert_eq!(feel(Some(false)), Some(Deed::Light(true)));
+        assert_eq!(feel(None), None);
+        assert_eq!(feel(Some(false)), None);
+        assert_eq!(feel(Some(true)), Some(Deed::Light(false)));
+    }
+
+    #[test]
     fn what_is_known_about_icons_holds_only_nearby() {
         let known = Known::default();
-        assert_eq!(recall(&known, 5, 5), None);
-        *known.lock().expect("known") = Some((5, 5, true));
-        assert_eq!(recall(&known, 9, 1), Some(true));
-        assert_eq!(recall(&known, 10, 5), None);
+        assert!(known.near(5, 5).is_none());
+        known.set(Some(Answer {
+            at: (5, 5),
+            is_icon: true,
+            when: Instant::now(),
+        }));
+        assert!(known.near(9, 1).is_some_and(|answer| answer.is_icon));
+        assert!(known.near(10, 5).is_none());
+        known.set(None);
+        assert!(known.near(5, 5).is_none());
     }
 }

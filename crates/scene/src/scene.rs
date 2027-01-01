@@ -17,7 +17,7 @@ use crate::layout::place_lyrics;
 use crate::loader::{Loading, News, Piece};
 use crate::motion::{Art, Changes, Lighting, Motion, RECENT, smooth};
 use crate::state::{Handle, Look, State};
-use crate::touch::{Map, Screens, Shown};
+use crate::touch::{Map, Screens, Shown, Thing};
 use crate::{Error, log};
 use gpu::{begin, free_upload_memory};
 use live::{Kit, LiveRoom};
@@ -134,7 +134,14 @@ impl Scene for RoomScene {
         let (Some(stage), Some(motion)) = (&mut self.stage, &mut self.motion) else {
             return Err("the room was drawn before it was prepared".into());
         };
-        let state = self.handle.get();
+        let mut state = self.handle.get();
+        // Nobody could switch on a lamp again that is out of the picture.
+        if !state.lamp_on && !stage.shown.touch.has(Thing::Lamp) {
+            state = Arc::new(State {
+                lamp_on: true,
+                ..(*state).clone()
+            });
+        }
         let changes = motion.step(&state, now, |count| stage.has_stack(count));
         stage.follow_stack(target, motion, state.recent.len().min(RECENT));
         stage

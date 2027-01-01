@@ -110,6 +110,27 @@ pub fn load(path: &Path) -> Result<(u32, u32, Vec<u8>), Error> {
 /// Unpacks a cover in any format Windows knows, shrunk so that no side is longer than `longest`.
 /// See-through parts become white paper.
 pub fn decode(file: &[u8], longest: u32) -> Result<Picture, Error> {
+    unpack(file, longest)?.on_paper()
+}
+
+/// The same for a file from Spotify's own app. That hands over the cover on a larger ground, with
+/// its own name below; only the cover is kept. Any other picture stays whole.
+pub fn decode_branded(file: &[u8], longest: u32) -> Result<Picture, Error> {
+    let whole = unpack(file, longest)?;
+    match whole.cover_on_ground() {
+        Some(part) => whole.cut(part).on_paper(),
+        None => whole.on_paper(),
+    }
+}
+
+/// Premultiplied, blue first.
+struct Unpacked {
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
+fn unpack(file: &[u8], longest: u32) -> Result<Unpacked, Error> {
     // The scaler gives blue first whatever it is fed, so ask for that order everywhere.
     let rows = Rows::open_as(file, &GUID_WICPixelFormat32bppPBGRA)?;
     let (width, height) = (rows.width, rows.height);
@@ -129,59 +150,83 @@ pub fn decode(file: &[u8], longest: u32) -> Result<Picture, Error> {
             scaler.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
         }
     }
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-        let paper = 255 - pixel[3];
-        for value in pixel {
-            *value = value.saturating_add(paper);
-        }
-    }
-    Picture::new(width, height, pixels).ok_or_else(|| "an empty picture".into())
+    Ok(Unpacked {
+        width: width as usize,
+        height: height as usize,
+        pixels,
+    })
 }
 
-impl Picture {
-    /// Only the cover, if this is one on a larger plain ground with more below it. That is how
-    /// Spotify hands covers to Windows: the ground is clear and its own name stands underneath.
-    pub fn without_ground(self) -> Self {
-        match self.cover_on_ground() {
-            Some(part) => self.cut(part),
-            None => self,
+impl Unpacked {
+    fn on_paper(mut self) -> Result<Picture, Error> {
+        for pixel in self.pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+            let paper = 255 - pixel[3];
+            for value in pixel {
+                *value = value.saturating_add(paper);
+            }
         }
+        Picture::new(self.width as u32, self.height as u32, self.pixels)
+            .ok_or_else(|| "an empty picture".into())
+    }
+
+    fn row(&self, y: usize) -> &[[u8; 4]] {
+        &self.pixels.as_chunks::<4>().0[y * self.width..][..self.width]
     }
 
     /// Left, top, width and height.
     fn cover_on_ground(&self) -> Option<[usize; 4]> {
-        /// Lossy files do not keep a plain ground quite plain.
+        let is_clear = |pixel: &[u8; 4]| pixel[3] < 128;
+        if !is_clear(self.row(self.height.checked_sub(1)?).first()?) {
+            return self.cover_on_painted_ground();
+        }
+        let is_bare = |y: &usize| self.row(*y).iter().all(is_clear);
+        let top = (0..self.height).find(|y| !is_bare(y))?;
+        let bottom = (top..self.height).find(is_bare)?;
+        let (mut left, mut right) = (self.width, 0);
+        for y in top..bottom {
+            left = left.min(self.row(y).iter().position(|p| !is_clear(p))?);
+            right = right.max(self.row(y).iter().rposition(|p| !is_clear(p))? + 1);
+        }
+        let size = [right - left, bottom - top];
+        let is_square = size[0].abs_diff(size[1]) * 20 <= size[0];
+        (is_square && size[0] * 2 >= self.width).then_some([left, top, size[0], size[1]])
+    }
+
+    /// Where nothing is clear, a cover cannot be told from a ground of its colour. So this only
+    /// knows the one size that Spotify uses, and looks whether everything around is plain.
+    fn cover_on_painted_ground(&self) -> Option<[usize; 4]> {
+        const WHOLE: usize = 300;
+        const COVER: [usize; 4] = [33, 0, 234, 234];
+        /// Lossy files do not keep a plain ground quite plain, least of all beside the cover.
         const CLOSE: u8 = 10;
-        let (width, height) = self.size();
-        let (width, height) = (width as usize, height as usize);
-        let pixels = self.pixels().as_chunks::<4>().0;
-        let ground = pixels[(height - 1) * width];
+        const EDGE: usize = 3;
+        if (self.width, self.height) != (WHOLE, WHOLE) {
+            return None;
+        }
+        let ground = self.row(WHOLE - 1)[0];
         let is_ground = |pixel: &[u8; 4]| {
             let mut pairs = pixel.iter().zip(&ground);
             pairs.all(|(a, b)| a.abs_diff(*b) <= CLOSE)
         };
-        let row = |y: usize| &pixels[y * width..][..width];
-        let is_plain = |y: &usize| row(*y).iter().all(is_ground);
-
-        let top = (0..height).find(|y| !is_plain(y))?;
-        let bottom = (top..height).find(is_plain)?;
-        let (mut left, mut right) = (width, 0);
-        for y in top..bottom {
-            left = left.min(row(y).iter().position(|p| !is_ground(p))?);
-            right = right.max(row(y).iter().rposition(|p| !is_ground(p))? + 1);
-        }
-        let size = [right - left, bottom - top];
-        let is_square = size[0].abs_diff(size[1]) * 20 <= size[0];
-        (is_square && size[0] * 2 >= width).then_some([left, top, size[0], size[1]])
+        let [left, _, width, height] = COVER;
+        let sides = |y: usize| {
+            let row = self.row(y);
+            let beside = row[..left - EDGE].iter();
+            beside.chain(&row[left + width + EDGE..]).all(is_ground)
+        };
+        let has_name = (height + EDGE..WHOLE).any(|y| !self.row(y).iter().all(is_ground));
+        let has_gap = self.row(height + EDGE).iter().all(is_ground);
+        ((0..WHOLE).all(sides) && has_gap && has_name).then_some(COVER)
     }
 
     fn cut(&self, [left, top, width, height]: [usize; 4]) -> Self {
-        let stride = self.size().0 as usize * 4;
-        let rows = self.pixels().chunks_exact(stride).skip(top).take(height);
-        let pixels = rows.flat_map(|row| &row[left * 4..][..width * 4]);
-        let pixels = pixels.copied().collect();
-        Self::new(width as u32, height as u32, pixels).expect("it lies inside")
+        let rows = (top..top + height).flat_map(|y| &self.row(y)[left..][..width]);
+        Self {
+            width,
+            height,
+            pixels: rows.flatten().copied().collect(),
+        }
     }
 }
 
@@ -240,9 +285,13 @@ mod tests {
     fn png(name: &str, size: (u32, u32), colour: [u8; 4]) -> Vec<u8> {
         let path = std::env::temp_dir().join(format!("runout-{}-{name}.png", std::process::id()));
         let pixels = colour.repeat(size.0 as usize * size.1 as usize);
-        save_png(&path, size, &pixels).expect("written");
-        let file = std::fs::read(&path).expect("read back");
-        std::fs::remove_file(&path).expect("removed");
+        file_of(&path, size, &pixels)
+    }
+
+    fn file_of(path: &Path, size: (u32, u32), bgra: &[u8]) -> Vec<u8> {
+        save_png(path, size, bgra).expect("written");
+        let file = std::fs::read(path).expect("read back");
+        std::fs::remove_file(path).expect("removed");
         file
     }
 
@@ -269,48 +318,73 @@ mod tests {
         assert_eq!(half.pixels(), [127, 127, 127, 255]);
     }
 
+    const CLEAR: [u8; 4] = [0; 4];
+    const WHITE: [u8; 4] = [255; 4];
+
+    /// Takes the cover off a picture of this size, given as BGRA.
+    fn branded(name: &str, side: usize, pixel: impl Fn(usize, usize) -> [u8; 4]) -> Picture {
+        let path = std::env::temp_dir().join(format!("runout-{}-{name}.png", std::process::id()));
+        let pixels: Vec<u8> = (0..side * side)
+            .flat_map(|i| pixel(i % side, i / side))
+            .collect();
+        let file = file_of(&path, (side as u32, side as u32), &pixels);
+        decode_branded(&file, 1024).expect("a picture")
+    }
+
     /// 300 x 300 with a cover of 234 at (33, 0), and below it something like a name.
-    fn framed(ground: [u8; 4], cover: impl Fn(usize, usize) -> [u8; 4]) -> Picture {
-        let pixel = |i: usize| {
-            let (x, y) = (i % 300, i / 300);
-            match (x, y) {
-                (33..267, 0..234) => cover(x - 33, y),
-                (100..200, 255..280) if x % 7 < 4 => [30, 215, 96, 255],
-                _ => ground,
-            }
-        };
-        let pixels = (0..300 * 300).flat_map(pixel).collect();
-        Picture::new(300, 300, pixels).expect("a picture")
+    fn framed(name: &str, ground: [u8; 4], cover: impl Fn(usize, usize) -> [u8; 4]) -> Picture {
+        branded(name, 300, |x, y| match (x, y) {
+            (33..267, 0..234) => cover(x - 33, y),
+            (100..200, 255..280) if x % 7 < 4 => [96, 215, 30, 255],
+            _ => ground,
+        })
     }
 
     #[test]
     fn a_cover_is_taken_off_its_ground() {
-        let colourful = |x: usize, y: usize| [x as u8, y as u8, 90, 255];
-        for ground in [[255; 4], [0, 0, 0, 255]] {
-            let cover = framed(ground, colourful).without_ground();
-            assert_eq!(cover.size(), (234, 234));
+        for (name, ground) in [
+            ("clear", CLEAR),
+            ("white", WHITE),
+            ("black", [0, 0, 0, 255]),
+        ] {
+            let colourful = |x: usize, y: usize| [90, y as u8, x as u8, 255];
+            let cover = framed(&format!("ground-{name}"), ground, colourful);
+            assert_eq!(cover.size(), (234, 234), "{name}");
             assert_eq!(cover.pixels()[..4], [0, 0, 90, 255]);
             assert_eq!(cover.pixels()[234 * 234 * 4 - 4..], [233, 233, 90, 255]);
         }
     }
 
     #[test]
+    fn white_covers_are_taken_off_whole() {
+        for (name, ground) in [("clear", CLEAR), ("white", WHITE)] {
+            let band = |_, y| if y < 40 { [0, 0, 0, 255] } else { WHITE };
+            let border = |x: usize, y: usize| match (x, y) {
+                (30..204, 30..204) => [7, 8, 9, 255],
+                _ => WHITE,
+            };
+            let band = framed(&format!("band-{name}"), ground, band);
+            assert_eq!(band.size(), (234, 234), "{name}");
+            let border = framed(&format!("border-{name}"), ground, border);
+            assert_eq!(border.size(), (234, 234), "{name}");
+            assert_eq!(border.pixels()[..4], WHITE);
+        }
+    }
+
+    #[test]
     fn a_cover_that_fills_its_picture_stays_whole() {
-        let size = |picture: Picture| picture.without_ground().size();
-        let plain = |w: u32, h: u32| {
-            Picture::new(w, h, [9, 9, 9, 255].repeat((w * h) as usize)).expect("a picture")
-        };
-        assert_eq!(size(plain(300, 300)), (300, 300));
-        assert_eq!(size(plain(1, 1)), (1, 1));
-        let full = (0..300 * 300).flat_map(|i| [(i % 300) as u8, (i / 300) as u8, 7, 255]);
-        let full = Picture::new(300, 300, full.collect()).expect("a picture");
-        assert_eq!(size(full), (300, 300));
-        // A white cover with a black band: what would be left is no cover.
-        let band = framed(
-            [255; 4],
-            |_, y| if y < 40 { [0, 0, 0, 255] } else { [255; 4] },
-        );
-        assert_eq!(size(band), (300, 300));
+        let plain = branded("plain", 300, |_, _| [9, 9, 9, 255]);
+        assert_eq!(plain.size(), (300, 300));
+        assert_eq!(branded("dot", 1, |_, _| WHITE).size(), (1, 1));
+        assert_eq!(branded("nothing", 4, |_, _| CLEAR).size(), (4, 4));
+        let full = branded("full", 300, |x, y| [7, y as u8, x as u8, 255]);
+        assert_eq!(full.size(), (300, 300));
+        // Its plain border belongs to it, as there is no name below.
+        let border = branded("own-border", 300, |x, y| match (x, y) {
+            (40..260, 40..260) => [1, 2, 3, 255],
+            _ => WHITE,
+        });
+        assert_eq!(border.size(), (300, 300));
     }
 
     #[test]

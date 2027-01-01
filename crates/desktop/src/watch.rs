@@ -289,7 +289,8 @@ fn process_of(window: HWND) -> u32 {
     process
 }
 
-fn facts(window: HWND) -> WindowFacts {
+/// Of a window that is visible as far as Windows is concerned.
+pub(crate) fn facts(window: HWND) -> WindowFacts {
     // SAFETY: plain queries; stale handles give zero.
     let (ex_style, minimised, own_process) = unsafe {
         (

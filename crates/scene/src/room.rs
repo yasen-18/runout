@@ -59,6 +59,10 @@ impl Room {
             .map_err(|error| format!("{}: {error}", path.display()))?;
         let mut room = Self::parse(&text).map_err(|error| format!("scene.json: {error}"))?;
         room.folder = folder.to_path_buf();
+        if room.knob_area.is_some() && !folder.join("knob.bin").is_file() {
+            crate::log::write(&format!("{}: no knob.bin, so no mark", folder.display()));
+            room.knob_area = None;
+        }
         let path = folder.join("tone.bin");
         let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         room.tone = parse_tone(&bytes)?;

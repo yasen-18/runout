@@ -73,7 +73,8 @@ impl Director {
             .spawn(move || {
                 let players = start_players(spotifast, &sender);
                 let wake = Box::new(move || waker.wake());
-                Worker::new(board, players, animations, sender, room, wake).run(&inbox);
+                let clock = daylight::is_day_now;
+                Worker::new(board, players, animations, clock, sender, room, wake).run(&inbox);
             })?;
 
         let sender = messages.clone();
@@ -158,6 +159,7 @@ struct Worker {
     energy_saver: bool,
     volume: f32,
     knob_lit: bool,
+    is_day_now: fn() -> bool,
     is_day: bool,
     /// When to look again.
     daylight_due: Instant,
@@ -168,6 +170,7 @@ impl Worker {
         board: Arc<Board>,
         players: Players,
         animations: bool,
+        is_day_now: fn() -> bool,
         messages: mpsc::Sender<Message>,
         room: Handle,
         wake: Box<dyn Fn()>,
@@ -190,13 +193,16 @@ impl Worker {
             energy_saver: false,
             volume: State::default().volume,
             knob_lit: false,
-            is_day: daylight::is_day_now(),
+            is_day_now,
+            is_day: is_day_now(),
             daylight_due: Instant::now() + DAYLIGHT_PAUSE,
         }
     }
 
     fn run(mut self, inbox: &mpsc::Receiver<Message>) {
         self.follow_settings();
+        // That only does what differs from the usual settings.
+        self.choose_look();
         let mut shown = self.state(Instant::now());
         self.room.set(shown.clone());
         loop {
@@ -231,7 +237,8 @@ impl Worker {
             let next_line = self.lyrics.next_change(self.snapshot(), now);
             let daylight = (self.settings.scene == Scene::ByTime).then_some(self.daylight_due);
             let next = self.show.next_change(now).into_iter();
-            let next = next.chain(next_line).chain(daylight);
+            let players = self.players.next_change();
+            let next = next.chain(next_line).chain(daylight).chain(players);
             let message = match next.min() {
                 Some(at) => inbox.recv_timeout(at.saturating_duration_since(Instant::now())),
                 None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -241,17 +248,20 @@ impl Worker {
                 Ok(message) => self.take(message),
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            self.follow_daylight();
+            let now = Instant::now();
+            if self.players.next_change().is_some_and(|due| due <= now) {
+                self.read_players(now);
+            }
+            self.follow_daylight(now);
         }
     }
 
-    fn follow_daylight(&mut self) {
-        let now = Instant::now();
+    fn follow_daylight(&mut self, now: Instant) {
         if self.settings.scene != Scene::ByTime || now < self.daylight_due {
             return;
         }
         self.daylight_due = now + DAYLIGHT_PAUSE;
-        let is_day = daylight::is_day_now();
+        let is_day = (self.is_day_now)();
         if is_day != self.is_day {
             self.is_day = is_day;
             log::write(if is_day {
@@ -408,7 +418,7 @@ impl Worker {
             .set_hide_cover_while_paused(new.hide_cover_while_paused);
         let choices = |s: &Settings| (s.scene, s.framing, s.background, s.size);
         if choices(&new) != choices(&old) {
-            self.is_day = daylight::is_day_now();
+            self.is_day = (self.is_day_now)();
             self.choose_look();
         }
         if new.photo != old.photo {
@@ -557,6 +567,10 @@ mod tests {
 
     impl Stage {
         fn new() -> Self {
+            Self::with_clock(|| false)
+        }
+
+        fn with_clock(is_day_now: fn() -> bool) -> Self {
             let (script, room) = (Script::default(), Handle::default());
             let wakes = Arc::new(AtomicU32::new(0));
             let (messages, inbox) = mpsc::channel();
@@ -579,7 +593,8 @@ mod tests {
                 let wake = Box::new(move || {
                     counter.fetch_add(1, Ordering::SeqCst);
                 });
-                Worker::new(for_worker, players, true, sender, handle, wake).run(&inbox);
+                Worker::new(for_worker, players, true, is_day_now, sender, handle, wake)
+                    .run(&inbox);
             });
             Self {
                 script,
@@ -800,6 +815,18 @@ mod tests {
         stage.wait_for(|state| !state.lamp_on);
         click(Thing::Lamp);
         stage.wait_for(|state| state.lamp_on);
+        stage.stop();
+    }
+
+    #[test]
+    fn the_usual_settings_show_the_room_as_it_is_outside() {
+        let stage = Stage::with_clock(|| true);
+        assert_eq!(stage.board.store.get(), Settings::default());
+        stage.wait_for(|state| state.look.scene == SceneKind::Day);
+        // What comes next does not change it back.
+        stage.messages.send(Message::Volume(0.75)).expect("sent");
+        let state = stage.wait_for(|state| state.volume == 0.75);
+        assert_eq!(state.look.scene, SceneKind::Day);
         stage.stop();
     }
 
