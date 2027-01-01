@@ -347,25 +347,4 @@ mod tests {
         assert_eq!(silent.turned(-0.25), level(0.25, true));
         assert_eq!(silent.turned(0.0), silent);
     }
-
-    /// Changes the PC's volume by one hundredth for a moment.
-    #[test]
-    #[ignore = "changes the volume of the PC"]
-    fn the_volume_of_windows_follows_and_is_heard_of() {
-        let (sender, told) = mpsc::channel();
-        let volume = Volume::start(move |level| {
-            let _ = sender.send(level);
-        })
-        .expect("started");
-        let next = || told.recv_timeout(Duration::from_secs(5)).expect("told");
-        let before = next();
-        let by = if before < 0.5 { 0.01 } else { -0.01 };
-        let turn = volume.turner();
-        turn(by);
-        let during = next();
-        turn(-by);
-        let after = next();
-        assert!((during - before - by).abs() < 0.002, "{before} {during}");
-        assert!((after - before).abs() < 0.002, "{before} {after}");
-    }
 }

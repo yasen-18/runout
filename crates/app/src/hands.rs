@@ -471,6 +471,51 @@ mod tests {
         }
     }
 
+    /// Turns the PC's volume down a little by wheel and by hand, and up again. Only the events are
+    /// made up: nothing moves the pointer.
+    #[test]
+    #[ignore = "changes the volume of the PC"]
+    fn a_turn_arrives_as_the_same_share_of_the_volume() {
+        let (sender, told) = mpsc::channel();
+        let volume = crate::volume::Volume::start(move |level| {
+            let _ = sender.send(level);
+        })
+        .expect("started");
+        // The last of what comes until nothing more does.
+        let settled = || {
+            let mut last = told.recv_timeout(Duration::from_secs(5)).expect("told");
+            while let Ok(next) = told.recv_timeout(Duration::from_millis(300)) {
+                last = next;
+            }
+            last
+        };
+        let (before, turn) = (settled(), volume.turner());
+        assert!(before > 0.15, "too quiet to test: {before}");
+        let mut hand = Hand::new();
+        let mut steps = vec![(Kind::Wheel(-1.0), KNOB)];
+        let around = |angle: f64| {
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let (x, y) = ((200.0 * sin).round() as i32, (-200.0 * cos).round() as i32);
+            (KNOB.0 + x, KNOB.1 + y)
+        };
+        steps.push((Kind::Press, (KNOB.0, KNOB.1 - 40)));
+        let back_and_forth = (0..=6).chain((0..6).rev());
+        steps.extend(back_and_forth.map(|i| (Kind::Move, around(f64::from(i) * -5.0))));
+        steps.push((Kind::Release, around(0.0)));
+        steps.push((Kind::Wheel(1.0), KNOB));
+        let mut wanted = before;
+        for (kind, place) in steps {
+            if let (_, Some(Deed::Turn(by))) = feel(&mut hand, kind, place) {
+                wanted += by;
+                turn(by);
+                let got = settled();
+                println!("{kind:?}: {by:+.4}, wanted {wanted:.4}, got {got:.4}");
+                assert!((got - wanted).abs() < 0.006, "{before} {wanted} {got}");
+            }
+        }
+        assert!((wanted - before).abs() < 0.002, "{before} {wanted}");
+    }
+
     #[test]
     fn the_light_waits_for_the_answer() {
         let mut hand = Hand::new();
