@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::spin::CHANGE_GRACE;
+use crate::spin::{CHANGE_GRACE, CHANGE_WINDOW};
 use crate::track::{PlayState, Snapshot};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,13 +121,22 @@ pub fn select(
     None
 }
 
+/// The lowest is the one that `select` shows.
+pub(crate) fn rank(state: Option<PlayState>) -> u8 {
+    match state {
+        Some(PlayState::Playing) => 0,
+        Some(PlayState::Paused) => 1,
+        _ => 2,
+    }
+}
+
 /// Combines the sources into the one reading to show.
 pub struct Players {
     sources: Vec<Box<dyn PlayerSource>>,
     choice: Choice,
     readings: Vec<Reading>,
     current: Option<usize>,
-    /// The one that is or was shown.
+    /// The one that is or was shown, or while `hold` lasts the one that skips.
     last: Option<SourceId>,
     /// Until when no other player may take over. Players pause for a moment when they skip.
     hold: Option<Instant>,
@@ -162,8 +171,11 @@ impl Players {
         let player = &self.readings[index].source;
         let mut sources = self.sources.iter();
         let taken = sources.any(|source| source.command(player, command));
-        if taken && command != Command::PlayPause {
-            self.hold = Some(Instant::now() + CHANGE_GRACE);
+        if taken {
+            self.last = Some(player.clone());
+            // A pause that was asked for is a real one.
+            let skips = command != Command::PlayPause;
+            self.hold = skips.then(|| Instant::now() + CHANGE_WINDOW + CHANGE_GRACE);
         }
         taken
     }
@@ -177,7 +189,10 @@ impl Players {
         let last = self.last.as_ref()?;
         let mut sources = self.readings.iter().map(|reading| &reading.source);
         let has_spotifast = sources.any(|id| *id == SourceId::Spotifast);
-        let index = self.readings.iter().position(|r| r.source == *last)?;
+        // One app can have several, and then the one that plays is shown.
+        let own = self.readings.iter().enumerate();
+        let own = own.filter(|(_, reading)| reading.source == *last);
+        let (index, _) = own.min_by_key(|(_, reading)| rank(Some(reading.snapshot.state)))?;
         self.choice.allows(last, has_spotifast).then_some(index)
     }
 
@@ -202,7 +217,9 @@ impl Players {
         let held = self.hold.and_then(|_| self.find_last());
         let held = held.filter(|index| candidates[*index].1 != PlayState::Stopped);
         self.current = held.or(chosen);
-        if let Some(current) = self.current() {
+        if self.hold.is_none()
+            && let Some(current) = self.current()
+        {
             self.last = Some(current.source.clone());
         }
 
@@ -436,12 +453,54 @@ mod tests {
         *script.lock().expect("test lock") = both(Paused);
         players.refresh();
         assert_eq!(players.current().map(|r| r.source.clone()), Some(app("A")));
+        // For as long as a pause after a skip can last.
+        let left = players.next_change().expect("looks again") - Instant::now();
+        assert!(left > Duration::from_secs(4), "{left:?}");
         // It stays paused, so the other one is heard.
-        let due = players.next_change().expect("looks again");
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        players.hold = Some(Instant::now());
         players.refresh();
         assert_eq!(players.current().map(|r| r.source.clone()), Some(app("B")));
         assert_eq!(players.next_change(), None);
+    }
+
+    #[test]
+    fn a_player_that_skips_comes_back_after_a_gap() {
+        let script = Arc::new(Mutex::new(Vec::new()));
+        let mut players = Players::new(vec![Box::new(Scripted(script.clone()))], Choice::Auto);
+        let shown = |players: &mut Players, state| {
+            *script.lock().expect("test lock") =
+                vec![reading(app("B"), Paused), reading(app("A"), state)];
+            players.refresh();
+            players.current().map(|r| r.source.clone())
+        };
+        assert_eq!(shown(&mut players, Playing), Some(app("A")));
+        assert!(players.command(Command::Next));
+        assert_eq!(shown(&mut players, Stopped), Some(app("B")));
+        assert_eq!(shown(&mut players, Playing), Some(app("A")));
+    }
+
+    #[test]
+    fn a_pause_that_was_asked_for_lets_others_take_over() {
+        let both = |state| vec![reading(app("A"), state), reading(app("B"), Playing)];
+        let script = Arc::new(Mutex::new(vec![reading(app("A"), Playing)]));
+        let mut players = Players::new(vec![Box::new(Scripted(script.clone()))], Choice::Auto);
+        players.refresh();
+        assert!(players.command(Command::Next));
+        assert!(players.command(Command::PlayPause));
+        *script.lock().expect("test lock") = both(Paused);
+        players.refresh();
+        assert_eq!(players.current().map(|r| r.source.clone()), Some(app("B")));
+    }
+
+    #[test]
+    fn of_two_sessions_of_an_app_the_one_that_plays_stays_while_it_skips() {
+        let sessions = vec![reading(app("A"), Paused), reading(app("A"), Playing)];
+        let script = Arc::new(Mutex::new(sessions));
+        let mut players = Players::new(vec![Box::new(Scripted(script))], Choice::Auto);
+        players.refresh();
+        assert!(players.command(Command::Next));
+        players.refresh();
+        assert_eq!(players.current().map(|r| r.snapshot.state), Some(Playing));
     }
 
     #[test]

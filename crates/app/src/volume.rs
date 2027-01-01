@@ -47,8 +47,8 @@ impl Level {
 
 enum Order {
     Turn(f32),
-    /// Somebody changed it, perhaps we.
-    Changed(Level),
+    /// Somebody changed it, perhaps we. Not by how much, as this can still be about the device before.
+    Changed,
     /// Sound goes somewhere else now.
     NewDevice,
     Stop,
@@ -180,24 +180,25 @@ fn serve(
             Err(mpsc::RecvTimeoutError::Timeout) => return End::OpenAgain(None),
             Err(mpsc::RecvTimeoutError::Disconnected) => return End::Stop,
         };
-        let (mut by, mut new_device) = (0.0, false);
+        let (mut by, mut changed, mut new_device) = (0.0, false, false);
         // Turning gives many orders at once; one answer to all is enough.
         for order in std::iter::once(first).chain(inbox.try_iter()) {
             match order {
                 Order::Turn(more) => by += more,
-                Order::Changed(level) => tell(level.heard()),
+                Order::Changed => changed = true,
                 Order::NewDevice => new_device = true,
                 Order::Stop => return End::Stop,
             }
         }
-        if by != 0.0
-            && let Some(output) = output
-            && let Err(error) = output.turn(by)
-        {
-            return End::OpenAgain(Some(error));
-        }
         if new_device {
             return End::OpenAgain(None);
+        }
+        let Some(output) = output else { continue };
+        let done = if by == 0.0 { Ok(()) } else { output.turn(by) };
+        match done.and_then(|()| changed.then(|| output.level()).transpose()) {
+            Ok(Some(level)) => tell(level.heard()),
+            Ok(None) => {}
+            Err(error) => return End::OpenAgain(Some(error)),
         }
     }
 }
@@ -291,14 +292,8 @@ impl Drop for Output {
 struct VolumeEvents(mpsc::Sender<Order>);
 
 impl IAudioEndpointVolumeCallback_Impl for VolumeEvents_Impl {
-    fn OnNotify(&self, data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
-        // SAFETY: Windows passes a structure that is valid during the call, or null.
-        if let Some(data) = unsafe { data.as_ref() } {
-            let _ = self.0.send(Order::Changed(Level {
-                share: data.fMasterVolume,
-                muted: data.bMuted.as_bool(),
-            }));
-        }
+    fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
+        let _ = self.0.send(Order::Changed);
         Ok(())
     }
 }

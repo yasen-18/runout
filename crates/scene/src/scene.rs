@@ -135,8 +135,13 @@ impl Scene for RoomScene {
             return Err("the room was drawn before it was prepared".into());
         };
         let mut state = self.handle.get();
+        // The lamp goes with the room that is coming, so that it is right when that room is there.
+        let room = match &stage.change {
+            Change::Fading(room, _) => room,
+            _ => &stage.shown,
+        };
         // Nobody could switch on a lamp again that is out of the picture.
-        if !state.lamp_on && !stage.shown.touch.has(Thing::Lamp) {
+        if !state.lamp_on && !room.touch.has(Thing::Lamp) {
             state = Arc::new(State {
                 lamp_on: true,
                 ..(*state).clone()

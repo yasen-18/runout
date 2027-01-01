@@ -317,7 +317,7 @@ impl LiveRoom {
             .map(longest_edge)
             .fold(0.0, f64::max);
 
-        let touch = Map::new(room, &look, fit);
+        let touch = Map::new(room, &look, fit, size);
         Ok(Self {
             drift: Drift::new(&room.lights, lighting),
             has_bulb: room.bulb.is_some(),

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use glam::DVec2;
 
-use crate::geometry::{Fit, Quad};
+use crate::geometry::{Area, Fit, Quad};
 use crate::room::Room;
 use crate::state::{Framing, Look};
 
@@ -36,7 +36,8 @@ pub struct Map {
 }
 
 impl Map {
-    pub(crate) fn new(room: &Room, look: &Look, fit: &Fit) -> Self {
+    /// Things of which nothing is on the screen are left out.
+    pub(crate) fn new(room: &Room, look: &Look, fit: &Fit, screen: (u32, u32)) -> Self {
         let is_there = |thing: Thing| {
             let without_light = thing == Thing::Lamp && !room.lights.iter().any(|l| l == "lamp");
             !without_light && (look.background || stays(thing, look.framing))
@@ -54,13 +55,17 @@ impl Map {
         let sleeves = room.recent.iter().enumerate().rev();
         let sleeves =
             sleeves.filter_map(|(i, quad)| quad.map(|quad| (Thing::Sleeve(i), quad.to_vec())));
-        let place = |outline: Vec<DVec2>| outline.into_iter().map(|at| fit.place(at)).collect();
+        let place = |outline: Vec<DVec2>| -> Option<Vec<DVec2>> {
+            let outline: Vec<_> = outline.into_iter().map(|at| fit.place(at)).collect();
+            let is_seen = Area::around(outline.iter().copied(), 0.0, screen).is_some();
+            is_seen.then_some(outline)
+        };
         Self {
             things: named
                 .chain(cover)
                 .chain(sleeves)
                 .filter(|(thing, _)| is_there(*thing))
-                .map(|(thing, outline)| (thing, place(outline)))
+                .filter_map(|(thing, outline)| Some((thing, place(outline)?)))
                 .collect(),
             knob: room.knob.map(|quad| {
                 let corners = fit.place_quad(&quad);
@@ -202,9 +207,21 @@ mod tests {
     const SCREEN: (u32, u32) = (1600, 960);
 
     fn map(name: &str, look: &Look) -> Map {
+        map_on(name, look, SCREEN)
+    }
+
+    fn map_on(name: &str, look: &Look, screen: (u32, u32)) -> Map {
         let folder = synthetic::folder(name);
         let room = Room::open(folder.path()).expect("room");
-        Map::new(&room, look, &Fit::cover(room.size, SCREEN))
+        Map::new(&room, look, &Fit::cover(room.size, screen), screen)
+    }
+
+    #[test]
+    fn what_a_narrow_screen_cuts_off_is_not_there() {
+        assert!(map("touch-lying", &Look::default()).has(Thing::Lamp));
+        let upright = map_on("touch-upright", &Look::default(), (540, 960));
+        assert!(!upright.has(Thing::Lamp));
+        assert!(upright.has(Thing::Record));
     }
 
     fn middle([left, top, right, bottom]: [f64; 4]) -> (f64, f64) {

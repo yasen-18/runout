@@ -13,7 +13,7 @@ pub const PAUSE_GRACE: Duration = Duration::from_millis(600);
 pub const CHANGE_GRACE: Duration = Duration::from_millis(1500);
 
 /// That pause began up to 1.4 s after the new track was there, or just before it.
-const CHANGE_WINDOW: Duration = Duration::from_millis(3000);
+pub const CHANGE_WINDOW: Duration = Duration::from_millis(3000);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Spin {

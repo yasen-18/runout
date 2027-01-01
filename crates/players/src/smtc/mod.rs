@@ -25,7 +25,7 @@ use windows::core::{Error, Result};
 pub use pure::AppFilter;
 use pure::{RawTimeline, ticks_since_1601};
 
-use crate::source::{Command, Event, PlayerSource, Reading, SourceId};
+use crate::source::{Command, Event, PlayerSource, Reading, SourceId, rank};
 use crate::spotifast::Nudge;
 use crate::track::{Art, PlayState, Snapshot, Track};
 
@@ -174,6 +174,7 @@ impl Worker {
         self.tell_spotifast(&sessions);
 
         loop {
+            put_playing_first(&mut sessions, |a, b| a.source == b.source, Watched::plays);
             self.publish(&sessions);
             let Ok(first) = inbox.recv() else {
                 return Ok(());
@@ -221,7 +222,7 @@ impl Worker {
         let current_app = manager
             .GetCurrentSession()
             .and_then(|session| session.SourceAppUserModelId());
-        let mut sessions = Vec::new();
+        let (mut sessions, mut in_front) = (Vec::new(), 0);
         for session in manager.GetSessions()? {
             // A session can vanish at any point here. Windows then signals another change.
             let Ok(app_id) = session.SourceAppUserModelId() else {
@@ -252,7 +253,8 @@ impl Worker {
             };
             self.read(&mut watched, true);
             if is_current {
-                sessions.insert(0, watched);
+                sessions.insert(in_front, watched);
+                in_front += 1;
             } else {
                 sessions.push(watched);
             }
@@ -320,12 +322,22 @@ impl Worker {
     }
 }
 
-/// The lowest is the one that `select` shows.
-fn rank(state: Option<PlayState>) -> u8 {
-    match state {
-        Some(PlayState::Playing) => 0,
-        Some(PlayState::Paused) => 1,
-        _ => 2,
+/// Moves whatever plays before the others of the same app, where it stays when it pauses. So a pause
+/// does not change which one is shown and gets the commands.
+fn put_playing_first<T>(
+    sessions: &mut [T],
+    is_same_app: impl Fn(&T, &T) -> bool,
+    plays: impl Fn(&T) -> bool,
+) {
+    for place in 1..sessions.len() {
+        let (before, rest) = sessions.split_at(place);
+        let now = &rest[0];
+        let idle = |other: &T| is_same_app(other, now) && !plays(other);
+        if plays(now)
+            && let Some(first) = before.iter().position(idle)
+        {
+            sessions[first..=place].rotate_right(1);
+        }
     }
 }
 
@@ -347,6 +359,11 @@ struct Details {
 }
 
 impl Watched {
+    fn plays(&self) -> bool {
+        let now = self.snapshot.as_ref();
+        now.is_some_and(|now| now.state == PlayState::Playing)
+    }
+
     fn read(&mut self, media_changed: bool) -> Result<()> {
         let session = &self.handlers.session;
         // Also retried when an earlier attempt failed.
@@ -605,6 +622,22 @@ fn poster(signals: &mpsc::Sender<Signal>, signal: Signal) -> impl Fn() + Send + 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_plays_goes_before_its_siblings_and_stays_there() {
+        // App, number of the session, and whether it plays.
+        let order = |sessions: &[(char, u8, bool)]| {
+            let mut sessions = sessions.to_vec();
+            put_playing_first(&mut sessions, |a, b| a.0 == b.0, |session| session.2);
+            sessions.iter().map(|session| session.1).collect::<Vec<_>>()
+        };
+        assert_eq!(order(&[]), []);
+        let idle = [('a', 1, false), ('b', 2, false), ('a', 3, false)];
+        assert_eq!(order(&idle), [1, 2, 3]);
+        assert_eq!(order(&[idle[0], idle[1], ('a', 3, true)]), [3, 1, 2]);
+        assert_eq!(order(&[idle[0], ('b', 2, true), idle[2]]), [1, 2, 3]);
+        assert_eq!(order(&[('a', 1, true), idle[1], ('a', 3, true)]), [1, 2, 3]);
+    }
 
     #[test]
     fn a_track_change_keeps_the_last_state() {

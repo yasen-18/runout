@@ -371,6 +371,36 @@ fn the_lamp_can_be_switched_off_and_on() {
 }
 
 #[test]
+fn a_room_without_a_lamp_to_click_comes_lit() {
+    let state = State {
+        lamp_on: false,
+        ..State::default()
+    };
+    let mut stage = Stage::new("lamp-gone", synthetic::SIZE, state.clone());
+    let hide_lamp = |folder: &synthetic::Folder| {
+        let path = folder.add(&day()).join("scene.json");
+        let text = std::fs::read_to_string(&path).expect("scene.json");
+        std::fs::write(&path, text.replace("\"lamp\":", "\"none\":")).expect("scene.json");
+    };
+    hide_lamp(&stage.folder);
+    let seconds = stage.rest(0.0);
+    let dark = stage.screen.read().expect("read back");
+    stage.look(|look| *look = day());
+    // Nobody wakes it after this.
+    stage.rest(seconds);
+    assert_eq!(*stage.shown(), day());
+    let after = stage.screen.read().expect("read back");
+    assert!(after != dark);
+
+    let mut lit = Stage::new("lamp-there", synthetic::SIZE, State::default());
+    hide_lamp(&lit.folder);
+    lit.look(|look| *look = day());
+    lit.scene.prepare(&lit.screen.target()).expect("day");
+    lit.rest(0.0);
+    assert!(after == lit.screen.read().expect("read back"));
+}
+
+#[test]
 fn a_scene_says_what_can_be_touched_for_as_long_as_it_lives() {
     use crate::touch::{Screens, Thing};
     use runout_desktop::geometry::Rect;

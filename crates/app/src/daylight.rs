@@ -61,7 +61,9 @@ fn here() -> Place {
 
 /// `zone` is the longitude at which the clock without summer time is right.
 fn guess(region: Option<(&str, Place)>, zone: f64) -> Place {
-    let is_near = |place: Place| (place.longitude - zone).abs() <= SAME_ZONE;
+    // Around the earth, as Samoa is to the west of 180 degrees but has the clock of the east.
+    let apart = |place: Place| (place.longitude - zone + 180.0).rem_euclid(360.0) - 180.0;
+    let is_near = |place: Place| apart(place).abs() <= SAME_ZONE;
     match region {
         Some((name, place)) if !WIDE.contains(&name) && is_near(place) => place,
         Some((_, place)) => Place {
@@ -181,6 +183,15 @@ mod tests {
         // clock of Berlin.
         assert_eq!(guess(Some(("IT", ROME)), 15.0), ROME);
         assert_eq!(guess(Some(("ES", at(40.4, -3.6))), 15.0), at(40.4, -3.6));
+        // Samoa and Tonga, 13 hours ahead.
+        assert_eq!(
+            guess(Some(("WS", at(-13.8, -172.3))), 195.0),
+            at(-13.8, -172.3)
+        );
+        assert_eq!(
+            guess(Some(("TO", at(-21.2, -175.2))), 195.0),
+            at(-21.2, -175.2)
+        );
         // On a journey to New York.
         assert_eq!(guess(Some(("IT", ROME)), -75.0), at(41.9, -75.0));
         // Los Angeles, Sydney, Perth and Shanghai.

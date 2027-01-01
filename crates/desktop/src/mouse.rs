@@ -20,7 +20,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    AccessibleObjectFromPoint, HWINEVENTHOOK, ROLE_SYSTEM_LISTITEM, SetWinEventHook, UnhookWinEvent,
+    AccessibleObjectFromPoint, HWINEVENTHOOK, ROLE_SYSTEM_CHECKBUTTON, ROLE_SYSTEM_LINK,
+    ROLE_SYSTEM_LISTITEM, ROLE_SYSTEM_PUSHBUTTON, ROLE_SYSTEM_TEXT, SetWinEventHook,
+    UnhookWinEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EVENT_SYSTEM_DESKTOPSWITCH, GA_ROOT, GUI_INMENUMODE, GUI_POPUPMENUMODE,
@@ -28,7 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetGUIThreadInfo, GetMessageW, GetWindow, GetWindowLongPtrW, HC_ACTION, HHOOK, IsWindowVisible,
     MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
     UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WS_EX_LAYERED, WS_EX_TOPMOST, WindowFromPoint,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WindowFromPoint,
 };
 
 use crate::coverage::stands_for_desktop;
@@ -188,17 +191,23 @@ const GONE: Event = Event {
 #[derive(Default)]
 struct Pulse {
     last: Option<(u32, (i32, i32))>,
+    /// Whether the hook has ever been called.
+    was_alive: bool,
     silent: u32,
 }
 
 impl Pulse {
     /// Whether the pointer has moved twice since the looks before without the hook being called.
     /// Once can be a program that puts the pointer somewhere.
+    ///
+    /// Windows does not call hooks either while a program with administrator rights is used. They
+    /// look dropped then, and so would each new one, so one that was never called is left alone.
     fn has_stopped(&mut self, calls: u32, pointer: (i32, i32)) -> bool {
         let last = self.last.replace((calls, pointer));
+        self.was_alive |= last.is_some_and(|(then, _)| then != calls);
         let is_silent = last.is_some_and(|(then, there)| then == calls && there != pointer);
         self.silent = if is_silent { self.silent + 1 } else { 0 };
-        self.silent >= 2
+        self.was_alive && self.silent >= 2
     }
 }
 
@@ -224,7 +233,10 @@ fn listen() {
             continue;
         }
         match (message.message, message.wParam.0 == 1, &mut hook) {
-            (WM_WATCH, true, None) => hook = install(),
+            (WM_WATCH, true, None) => {
+                hook = install();
+                look_again();
+            }
             (WM_WATCH, true, Some(present)) => {
                 let stopped = |at| present.pulse.has_stopped(CALLS.get(), at);
                 if pointer().is_some_and(stopped) {
@@ -232,16 +244,20 @@ fn listen() {
                     drop(hook.take());
                     hook = install();
                 }
+                // What lies under a resting pointer changes too.
+                look_again();
             }
             (WM_WATCH, false, Some(_)) => hook = None,
-            (WM_AGAIN, _, Some(_)) => {
-                if let Some((x, y)) = pointer() {
-                    let kind = Kind::Move;
-                    feel(Event { kind, x, y });
-                }
-            }
+            (WM_AGAIN, _, Some(_)) => look_again(),
             _ => {}
         }
+    }
+}
+
+fn look_again() {
+    if let Some((x, y)) = pointer() {
+        let kind = Kind::Move;
+        feel(Event { kind, x, y });
     }
 }
 
@@ -359,7 +375,7 @@ fn is_laid_over_desktop(window: HWND, x: i32, y: i32) -> bool {
         GetWindowLongPtrW(window, GWL_EXSTYLE) as u32
     };
     // Nearly every window ends here.
-    if style & WS_EX_LAYERED.0 == 0 {
+    if !can_be_a_desktop(style) {
         return false;
     }
     let place = Rect::new(x, y, x + 1, y + 1);
@@ -379,7 +395,15 @@ fn is_laid_over_desktop(window: HWND, x: i32, y: i32) -> bool {
     )
 }
 
-/// Whether the desktop has an icon at this place. Asks Explorer, which can take long, and needs COM
+/// Something that Windows lists among the open programs is no desktop, even if it is see-through and
+/// fills the screen.
+fn can_be_a_desktop(ex_style: u32) -> bool {
+    let unlisted = WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
+    ex_style & WS_EX_LAYERED.0 != 0 && ex_style & unlisted != 0
+}
+
+/// Whether the desktop has an icon at this place, or something else to click on, as a desktop of
+/// another program may have. Asks Explorer or that program, which can take long, and needs COM
 /// on the calling thread. Without an answer it says yes, as opening an icon matters more.
 pub fn is_icon(x: i32, y: i32) -> bool {
     let (mut object, mut child) = (None, VARIANT::default());
@@ -390,7 +414,15 @@ pub fn is_icon(x: i32, y: i32) -> bool {
             .and_then(|object| object.get_accRole(&child))
     };
     match role.and_then(|role| i32::try_from(&role)) {
-        Ok(role) => role == ROLE_SYSTEM_LISTITEM as i32,
+        Ok(role) => [
+            ROLE_SYSTEM_LISTITEM,
+            ROLE_SYSTEM_PUSHBUTTON,
+            ROLE_SYSTEM_CHECKBUTTON,
+            ROLE_SYSTEM_LINK,
+            ROLE_SYSTEM_TEXT,
+        ]
+        .iter()
+        .any(|known| *known as i32 == role),
         Err(_) => true,
     }
 }
@@ -437,6 +469,26 @@ mod tests {
         assert!(!pulse.has_stopped(9, (100, 0)));
         assert!(!pulse.has_stopped(9, (101, 0)));
         assert!(pulse.has_stopped(9, (102, 0)));
+    }
+
+    #[test]
+    fn a_hook_that_was_never_called_is_not_replaced() {
+        let mut pulse = Pulse::default();
+        for x in 0..9 {
+            assert!(!pulse.has_stopped(5, (x, 0)));
+        }
+        assert!(!pulse.has_stopped(6, (9, 0)));
+        assert!(!pulse.has_stopped(6, (10, 0)));
+        assert!(pulse.has_stopped(6, (11, 0)));
+    }
+
+    #[test]
+    fn open_programs_are_no_desktop() {
+        let (layered, tool) = (WS_EX_LAYERED.0, WS_EX_TOOLWINDOW.0);
+        assert!(can_be_a_desktop(layered | tool));
+        assert!(can_be_a_desktop(layered | WS_EX_NOACTIVATE.0));
+        assert!(!can_be_a_desktop(layered));
+        assert!(!can_be_a_desktop(tool));
     }
 
     #[test]

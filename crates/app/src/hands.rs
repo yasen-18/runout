@@ -26,6 +26,8 @@ const SAME_PLACE: i32 = 4;
 const FRESH: Duration = Duration::from_secs(1);
 /// A click that had to wait longer for Explorer is forgotten. By then nobody expects it.
 const LATE: Duration = Duration::from_secs(1);
+/// So long after the button was let go Explorer should have put down what was being dragged.
+const PUT_DOWN: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Deed {
@@ -194,7 +196,8 @@ impl Known {
 
 /// For the thread that may wait for Explorer.
 enum Task {
-    LookForIcon(i32, i32),
+    /// Not before the given time. Only the latest of these counts.
+    LookForIcon((i32, i32), Instant),
     Click(Deed, (i32, i32), Instant),
 }
 
@@ -226,7 +229,7 @@ impl Hands {
                     Ground::WithIcons => {
                         let answer = known.near(x, y);
                         if answer.is_none_or(|answer| answer.when.elapsed() > FRESH) {
-                            let _ = tasks.send(Task::LookForIcon(x, y));
+                            let _ = tasks.send(Task::LookForIcon((x, y), Instant::now()));
                         }
                         answer.map(|answer| answer.is_icon)
                     }
@@ -242,6 +245,8 @@ impl Hands {
             if event.kind == Kind::Release && !keep {
                 // Explorer may put an icon down here, but gets to know of this only after us.
                 known.set(None);
+                let later = Instant::now() + PUT_DOWN;
+                let _ = tasks.send(Task::LookForIcon((event.x, event.y), later));
             }
             match deed {
                 Some(Deed::Turn(by)) => turn(by),
@@ -283,12 +288,21 @@ impl Drop for Hands {
 fn work(inbox: &mpsc::Receiver<Task>, known: &Known, act: impl Fn(Deed), again: impl Fn()) {
     // SAFETY: undone below if it succeeded, on the same thread.
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    while let Ok(first) = inbox.recv() {
+    let mut place: Option<((i32, i32), Instant)> = None;
+    loop {
+        let task = match place {
+            Some((_, at)) => inbox.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => inbox.recv().map_err(Into::into),
+        };
+        let first = match task {
+            Ok(task) => Some(task),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         // Only the last place matters, as the pointer has left the others.
-        let mut place = None;
-        for task in std::iter::once(first).chain(inbox.try_iter()) {
+        for task in first.into_iter().chain(inbox.try_iter()) {
             match task {
-                Task::LookForIcon(x, y) => place = Some((x, y)),
+                Task::LookForIcon(at, when) => place = Some((at, when)),
                 Task::Click(deed, (x, y), when) => {
                     let is_free = match mouse::desktop_at(x, y) {
                         Some(Ground::Bare) => true,
@@ -302,13 +316,10 @@ fn work(inbox: &mpsc::Receiver<Task>, known: &Known, act: impl Fn(Deed), again: 
                 }
             }
         }
-        if let Some((x, y)) = place {
-            let is_icon = mouse::is_icon(x, y);
-            known.set(Some(Answer {
-                at: (x, y),
-                is_icon,
-                when: Instant::now(),
-            }));
+        if let Some((at, _)) = place.take_if(|(_, when)| *when <= Instant::now()) {
+            let is_icon = mouse::is_icon(at.0, at.1);
+            let when = Instant::now();
+            known.set(Some(Answer { at, is_icon, when }));
             again();
         }
     }
