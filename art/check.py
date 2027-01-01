@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw, ImageFont
 from files import NAMES, Room
 
 ASSETS, OUT = Path(sys.argv[1]), Path(sys.argv[2])
-FILES = {"room.bin", "masks.png", "scene.json", "tone.bin", "cutout.png", "thumb.png"}
+FILES = {"room.bin", "knob.bin", "masks.png", "scene.json", "tone.bin", "cutout.png", "thumb.png"}
 problems = []
 
 
@@ -99,7 +99,8 @@ def main():
     check_art(room)
     check_cutout(room)
     expect(Image.open(ASSETS / "thumb.png").size == (480, 300), "thumb.png is not 480x300")
-    expect({f.name for f in ASSETS.iterdir()} == FILES, "files missing or left over")
+    # stack.py renews its folder after this
+    expect({f.name for f in ASSETS.iterdir()} - {"stack"} == FILES, "files missing or left over")
     size = sum(f.stat().st_size for f in ASSETS.iterdir())
     print(f"asset size {size / 1e6:.1f} MB:", {f.name: f.stat().st_size for f in ASSETS.iterdir()})
     raise SystemExit(f"{len(problems)} problems" if problems else 0)

@@ -1,6 +1,7 @@
 """Camera, render settings and the files pack.py reads: one light layer per group, masks, cutout and geometry."""
 import json
 import math
+import os
 
 import bpy
 from bpy_extras.object_utils import world_to_camera_view
@@ -25,9 +26,28 @@ def camera(at, lens, shift=0.0, down=0.0):
     bpy.context.scene.camera = ob
 
 
+def use_gpu(scene):
+    """The graphics card is more than twice as fast. CYCLES_DEVICE=CPU keeps it free."""
+    if os.environ.get("CYCLES_DEVICE") == "CPU":
+        return
+    cycles = bpy.context.preferences.addons["cycles"].preferences
+    for kind in ("OPTIX", "HIP", "ONEAPI"):
+        try:
+            cycles.compute_device_type = kind
+        except TypeError:
+            continue
+        cycles.get_devices()
+        for device in cycles.devices:
+            device.use = device.type == kind
+        if any(device.use for device in cycles.devices):
+            scene.cycles.device = "GPU"
+            return
+
+
 def settings(height, samples, threads, exposure):
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
+    use_gpu(scene)
     scene.cycles.samples = samples
     scene.cycles.use_denoising = True
     scene.cycles.max_bounces = 10
@@ -48,14 +68,39 @@ def project(at):
     return [p.x, 1 - p.y]
 
 
-def write_geometry(out, groups, exposure, bulb=None, corner=None):
-    """`bulb` is the middle of a glowing bulb and its radius, `corner` a point where desk and wall meet."""
+def crop(area, height):
+    """Render only this part, given as x, y, width and height in pixels from the top left. None for the whole picture."""
+    render = bpy.context.scene.render
+    render.use_border = render.use_crop_to_border = area is not None
+    if area is None:
+        return
+    x, y, w, h = area
+    # A little inside the pixels' edges, so that rounding cannot add or drop a row
+    left, right = (x + 0.1) / (height * 16 / 9), (x + w + 0.1) / (height * 16 / 9)
+    low, high = (height - y - h + 0.1) / height, (height - y + 0.1) / height
+    render.border_min_x, render.border_max_x = left, min(right, 1)
+    render.border_min_y, render.border_max_y = low, min(high, 1)
+
+
+def area_around(points, height, margin):
+    """The part of the picture that holds these places in the room, as `crop` takes it."""
+    size = (height * 16 // 9, height)
+    places = [[share * length for share, length in zip(project(at), size)] for at in points]
+    low = [max(int(min(p[i] for p in places)) - margin, 0) for i in (0, 1)]
+    high = [min(math.ceil(max(p[i] for p in places)) + margin, size[i]) for i in (0, 1)]
+    return [low[0], low[1], high[0] - low[0], high[1] - low[1]]
+
+
+def write_geometry(out, groups, exposure, touch, bulb=None, corner=None):
+    """`touch` holds the outlines of what can be clicked or turned, `bulb` is the middle of a glowing bulb and its radius, `corner` a
+    point where desk and wall meet."""
     bpy.context.view_layer.update()
     data = {
         "layers": groups,
         "exposure": exposure,
         "quads": {name: [project(face.matrix_world @ Vector(c)) for c in corners]
                   for name, (face, corners) in QUADS.items()},
+        "touch": {name: [project(at) for at in points] for name, points in touch.items()},
     }
     if bulb:
         middle, radius = bulb
@@ -89,10 +134,13 @@ def render_light(out, groups):
     scene = bpy.context.scene
     view = scene.view_layers[0]
     view.cycles.denoising_store_passes = True
+    # They are already there if this is the second picture
     for group in groups:
-        view.lightgroups.add(name=group)
+        if group not in view.lightgroups:
+            view.lightgroups.add(name=group)
     for mask in MASKS:
-        view.aovs.add().name = mask
+        if mask not in view.aovs:
+            view.aovs.add().name = mask
     # Cycles only cleans the combined picture, so every light group is cleaned here
     tree, passes, save = output_tree(out)
     for group in groups:

@@ -53,23 +53,10 @@ def build_scene(out, scene, view, height, samples, threads, count):
     return room, gone
 
 
-def crop(area, height):
-    """Render only this part, given in pixels from the top left."""
-    import bpy
-    x, y, w, h = area
-    # A little inside the pixels' edges, so that rounding cannot add or drop a row
-    left, right = (x + 0.1) / (height * 16 / 9), (x + w + 0.1) / (height * 16 / 9)
-    low, high = (height - y - h + 0.1) / height, (height - y + 0.1) / height
-    render = bpy.context.scene.render
-    render.use_border = render.use_crop_to_border = True
-    render.border_min_x, render.border_max_x = left, min(right, 1)
-    render.border_min_y, render.border_max_y = low, min(high, 1)
-
-
 def render(out, scene, view, height, samples, threads, count, area, parts):
     room, gone = build_scene(out, scene, view, height, samples, threads, count)
     if area:
-        crop(area, height)
+        room.passes.crop(area, height)
     room.passes.render_light(out, room.GROUPS[scene])
     if "cutout" in parts:
         kept, dropped = ([ob for ob in things if ob not in gone] for things in (room.kept, room.dropped))
@@ -91,7 +78,7 @@ def render_masks(out, scene, view, height, threads):
     high = np.minimum(corners.max(axis=0).astype(int) + margin, (width, height))
     area = [int(n) for n in (*low, *(high - low))]
     (out / "area.json").write_text(json.dumps(area))
-    crop(area, height)
+    room.passes.crop(area, height)
     room.passes.render_light(out, [])
 
 

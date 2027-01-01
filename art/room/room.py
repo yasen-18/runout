@@ -3,8 +3,10 @@
 blender -b -P room.py -- OUT_DIR SCENE VIEW HEIGHT SAMPLES THREADS PARTS
 
 SCENE is evening, day or turntable; VIEW is wide, mid or close. PARTS is light, cutout or light,cutout.
-Writes to OUT_DIR what passes.py describes, and geometry.json.
+Writes to OUT_DIR what passes.py describes, geometry.json, and with light also knob/: the part with the volume knob, its top
+covered with the paint of its mark.
 """
+import json
 import math
 import sys
 from pathlib import Path
@@ -16,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lights
 import passes
 import things
-from materials import brushed, material, plaster, wood
+from materials import brushed, gilt, plaster, timber
 
 argv = sys.argv[sys.argv.index("--") + 1:]
 OUT, SCENE, VIEW = Path(argv[0]).resolve(), argv[1], argv[2]
@@ -42,24 +44,31 @@ LAMP = Vector((0.6 + CLOSER["lamp"], 0.235, 0))
 
 
 def evening_palette():
-    walnut = wood("walnut", (0.05, 0.022, 0.01), (0.22, 0.1, 0.045), 5, 0.42)
+    """Each wooden thing is another tree: a mahogany desk of wide boards, a walnut deck, a cherry stand and a dark oak frame."""
     return things.Palette(
-        desk=wood("desk", (0.05, 0.012, 0.005), (0.16, 0.045, 0.019), 3.2, 0.36, coat=0.2, stretch=(1, 48, 48)),
+        desk=timber("desk", (0.035, 0.009, 0.004), (0.17, 0.05, 0.021), 0.34, coat=0.3, ring=0.0055, board=0.19, waves=6, pores=0.6,
+                    worn=(0.2, 0.08, 0.035)),
         wall=plaster((0.62, 0.49, 0.42)),
-        base=walnut,
-        stand=wood("stand", (0.08, 0.034, 0.014), (0.27, 0.12, 0.05), 6, 0.4),
-        frame=walnut,
-        cartridge_color=(0.35, 0.05, 0.02))
+        base=timber("walnut", (0.028, 0.012, 0.006), (0.2, 0.095, 0.045), 0.4, coat=0.1, ring=0.0032, pith=(0.05, -0.05), waves=7,
+                    pores=0.65, worn=(0.3, 0.16, 0.085)),
+        stand=timber("cherry", (0.13, 0.045, 0.018), (0.3, 0.125, 0.052), 0.42, ring=0.0021, pith=(0.01, -0.13), waves=3, pores=0.2,
+                     worn=(0.42, 0.22, 0.11), fibre=0.15),
+        frame=timber("oak", (0.02, 0.01, 0.006), (0.085, 0.045, 0.026), 0.55, ring=0.0026, pith=(-0.04, -0.03), waves=2, pores=0.8,
+                     worn=(0.2, 0.115, 0.065), fibre=0.4),
+        cartridge_color=(0.35, 0.05, 0.02),
+        paper_color=(0.55, 0.47, 0.38))
 
 
 def day_palette():
     return things.Palette(
-        desk=wood("desk", (0.31, 0.14, 0.042), (0.6, 0.325, 0.115), 3.2, 0.4, coat=0.15, stretch=(1, 40, 40), pore=0.72),
+        desk=timber("desk", (0.3, 0.135, 0.042), (0.62, 0.35, 0.135), 0.4, coat=0.18, ring=0.006, board=0.17, waves=6, pores=0.4,
+                    worn=(0.7, 0.46, 0.22)),
         wall=plaster((0.84, 0.745, 0.57)),
-        base=wood("walnut", (0.1, 0.045, 0.02), (0.24, 0.115, 0.052), 3.4, 0.42, stretch=(1, 34, 34), pore=0.6),
-        stand=wood("stand", (0.19, 0.085, 0.032), (0.38, 0.19, 0.078), 3.8, 0.42, stretch=(1, 34, 34), pore=0.6),
-        frame=material("gilt", (0.83, 0.58, 0.25), 0.3, 1.0),
-        texture=True)
+        base=timber("walnut", (0.06, 0.027, 0.013), (0.25, 0.125, 0.06), 0.42, coat=0.08, ring=0.0032, pith=(0.05, -0.05), waves=7,
+                    pores=0.55, worn=(0.4, 0.23, 0.12)),
+        stand=timber("cherry", (0.2, 0.08, 0.03), (0.42, 0.2, 0.085), 0.42, ring=0.0021, pith=(0.01, -0.13), waves=3, pores=0.2,
+                     worn=(0.55, 0.32, 0.16), fibre=0.15),
+        frame=gilt("gilt"))
 
 
 def evening_lights():
@@ -101,7 +110,7 @@ def build_room():
     evening = SCENE == "evening"
     desk = things.room(palette)
     groups, seen = {}, set(bpy.data.objects)
-    for name, build in (("deck", lambda: things.deck(palette, near=not (evening and VIEW == "wide"))),
+    for name, build in (("deck", lambda: things.deck(palette)),
                         ("stand", lambda: things.stand(palette, CLOSER["stand"])),
                         ("stack", lambda: things.stack(palette, CLOSER["stack"])),
                         ("lamp", lambda: things.lamp(palette, LAMP, "lamp" if evening else None))):
@@ -124,9 +133,11 @@ def build_room():
 
 def build_turntable():
     palette = things.Palette(
-        desk=wood("desk", (0.12, 0.045, 0.016), (0.3, 0.125, 0.045), 3.0, 0.42, coat=0.12, stretch=(1, 34, 34), pore=0.65),
+        desk=timber("desk", (0.1, 0.037, 0.013), (0.32, 0.14, 0.052), 0.42, coat=0.15, ring=0.0058, board=0.16, waves=6, pores=0.45,
+                    worn=(0.4, 0.2, 0.09)),
         wall=None,
-        base=wood("walnut", (0.055, 0.022, 0.01), (0.19, 0.08, 0.034), 3.4, 0.36, coat=0.3, stretch=(1, 34, 34), pore=0.6),
+        base=timber("walnut", (0.035, 0.015, 0.007), (0.19, 0.085, 0.038), 0.36, coat=0.3, ring=0.0032, pith=(0.05, -0.05), waves=7,
+                    pores=0.55, worn=(0.33, 0.18, 0.09)),
         stand=None, frame=None)
     desk = things.turntable(palette, brushed("brushed", (0.72, 0.69, 0.64), 0.34))
     kept = [ob for ob in bpy.data.objects if ob is not desk]
@@ -139,8 +150,15 @@ bpy.ops.wm.read_factory_settings(use_empty=True)
 OUT.mkdir(parents=True, exist_ok=True)
 ground, kept, dropped, glass, bulb = build_turntable() if SCENE == "turntable" else build_room()
 passes.settings(HEIGHT, SAMPLES, THREADS, EXPOSURE)
-passes.write_geometry(OUT, GROUPS[SCENE], EXPOSURE, bulb, None if SCENE == "turntable" else Vector((0, things.WALL_Y, 0)))
+passes.write_geometry(OUT, GROUPS[SCENE], EXPOSURE, things.TOUCH, bulb, None if SCENE == "turntable" else Vector((0, things.WALL_Y, 0)))
 if "light" in PARTS:
     passes.render_light(OUT, GROUPS[SCENE])
+    area = passes.area_around(things.TOUCH["knob"], HEIGHT, HEIGHT // 90)
+    (OUT / "knob").mkdir(exist_ok=True)
+    (OUT / "knob/area.json").write_text(json.dumps(area))
+    things.paint_knob()
+    passes.crop(area, HEIGHT)
+    passes.render_light(OUT / "knob", GROUPS[SCENE])
+    passes.crop(None, HEIGHT)
 if "cutout" in PARTS:
     passes.render_cutout(OUT, kept, dropped, ground, glass)

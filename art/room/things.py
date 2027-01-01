@@ -5,12 +5,15 @@ from dataclasses import dataclass
 import bpy
 from mathutils import Vector
 
-from materials import art_paper, glow, material, paper_texture, vinyl
+from materials import (art_paper, blown_glass, braided, bronze, glow, material, moulded, painted, paper_texture, polished, rubber,
+                       turned, vinyl)
 from shapes import QUADS, art_face, box, disc, lathe, rail, tube
 
 WALL_Y = 0.5
 TOP = 0.082  # upper side of the deck's plate
 SUN = (0.75, 0.55, -0.4)  # the way the sunlight goes
+# What can be clicked or turned: name to the points around it, in the world
+TOUCH = {}
 
 
 @dataclass
@@ -20,20 +23,22 @@ class Palette:
     base: bpy.types.Material
     stand: bpy.types.Material
     frame: bpy.types.Material
-    texture: bool = False  # visible paper texture on sleeves
     cartridge_color: tuple = (0.42, 0.33, 0.22)
+    paper_color: tuple = (0.78, 0.71, 0.6)
 
     def __post_init__(self):
-        self.plate = material("plate", (0.56, 0.48, 0.4), 0.42)
-        self.alu = material("aluminium", (0.78, 0.77, 0.75), 0.24, 1.0)
-        self.brass = material("brass", (0.72, 0.45, 0.2), 0.26, 1.0)
-        self.bronze = material("bronze", (0.16, 0.085, 0.04), 0.34, 1.0)
-        self.black = material("black", (0.012, 0.012, 0.012), 0.38)
-        self.cartridge = material("cartridge", self.cartridge_color, 0.4)
-        self.paper = material("paper", (0.55, 0.47, 0.38), 0.8)
-        if self.texture:
-            self.paper.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.78, 0.71, 0.6, 1)
-            paper_texture(self.paper)
+        self.plate = painted("plate", (0.56, 0.48, 0.4), 0.42)
+        self.alu = turned("aluminium", (0.78, 0.77, 0.75), 0.24)
+        self.brass = turned("brass", (0.72, 0.45, 0.2), 0.26, tarnish=(0.42, 0.34, 0.28), dull=0.8)
+        self.arm_brass = polished("arm_brass", (0.72, 0.45, 0.2), 0.26)
+        self.arm_alu = polished("arm_aluminium", (0.78, 0.77, 0.75), 0.24)
+        self.bronze = bronze("bronze", (0.16, 0.085, 0.04), 0.34)
+        self.black = moulded("black", (0.012, 0.012, 0.012), 0.38)
+        self.rubber = rubber("rubber")
+        self.cord = braided("cord")
+        self.cartridge = moulded("cartridge", self.cartridge_color, 0.4, tuple(min(1, c * 1.6) for c in self.cartridge_color))
+        self.paper = material("paper", self.paper_color, 0.8)
+        paper_texture(self.paper)
 
 
 def room(p):
@@ -42,21 +47,50 @@ def room(p):
     return desk
 
 
-def deck(p, near=False):
-    """Our own layout, with the arm base on the right and two controls in front. `near` adds what only shows close up."""
+def touch_ring(name, middle, radius):
+    TOUCH[name] = [Vector(middle) + Vector((radius * math.cos(a), radius * math.sin(a), 0)) for a in (math.tau * i / 24 for i in range(24))]
+
+
+def knob(p, at):
+    """The volume knob, standing on the plate at `at`, with printed marks around it from -135 to 135 degrees.
+
+    It has no mark of its own. The app draws that, in the light that `paint_knob` shows, and so can turn it to any angle."""
+    radius, height = 0.0165, 0.0165
+    lathe("knob", [(radius * 1.03, 0), (radius * 1.03, 0.0016), (radius, 0.0022), (radius, height - 0.0012),
+                   (radius * 0.955, height), (0.0005, height)], at, p.brass, 720, 36, 0.05)
+    cap_r = radius * 0.9
+    cap = disc("knob_cap", cap_r, 0.0012, at + Vector((0, 0, height + 0.0004)), p.brass, 0.0004)
+    QUADS["knob"] = (cap, [(x * cap_r, y * cap_r, 0.0006) for x, y in ((-1, 1), (1, 1), (1, -1), (-1, -1))])
+    for i in range(11):
+        a = math.radians(-135 + 27 * i)
+        long = 0.0042 if i in (0, 5, 10) else 0.0026
+        out = Vector((math.sin(a), math.cos(a), 0)) * (radius + 0.0034 + long / 2)
+        box("dial", (0.0009, long, 0.0002), at + out + Vector((0, 0, 0.00005)), p.black, rot=(0, 0, -a))
+    touch_ring("knob", at + Vector((0, 0, height * 0.6)), radius * 1.3)
+
+
+def paint_knob():
+    """Covers the top of the knob with the paint of its mark."""
+    cap = bpy.data.objects["knob_cap"]
+    cap.data.materials.clear()
+    cap.data.materials.append(material("mark", (0.86, 0.82, 0.74), 0.55))
+
+
+def deck(p):
+    """Our own layout, with the arm base on the right and the volume knob in front."""
     box("base", (0.45, 0.35, 0.05), (0, 0, 0.033), p.base, 0.004)
     box("plate", (0.446, 0.346, 0.018), (0, 0, 0.067), p.plate, 0.003)
     for x in (-0.18, 0.18):
         for y in (-0.13, 0.13):
-            disc("foot", 0.022, 0.012, (x, y, 0.005), p.black, 0.002)
+            disc("foot", 0.022, 0.012, (x, y, 0.005), p.rubber, 0.002)
     c = Vector((-0.052, 0.008, 0))
     for i, z in enumerate((0.0, 0.0062, 0.0124)):
         disc("platter", 0.1475 + i * 0.0012, 0.0056, (c.x, c.y, TOP + z), p.alu, 0.0012)
-    disc("mat", 0.148, 0.002, (c.x, c.y, TOP + 0.017), p.black)
+    disc("mat", 0.148, 0.002, (c.x, c.y, TOP + 0.017), p.rubber)
     r_top = TOP + 0.0205
     disc("record", 0.1505, 0.0022, (c.x, c.y, r_top - 0.0011), vinyl(), 0.0006)
     label_r = 0.0465
-    label = disc("label", label_r, 0.0006, (c.x, c.y, r_top + 0.0002), art_paper("label_art", "mask0", 1, p.texture))
+    label = disc("label", label_r, 0.0006, (c.x, c.y, r_top + 0.0002), art_paper("label_art", "mask0", 1, True))
     QUADS["label"] = (label, [(x * label_r, y * label_r, 0.0003) for x, y in ((-1, 1), (1, 1), (1, -1), (-1, -1))])
     disc("spindle", 0.0032, 0.014, (c.x, c.y, r_top + 0.006), p.alu, 0.001)
 
@@ -69,7 +103,7 @@ def deck(p, near=False):
     back = Vector((pivot.x + 0.034, pivot.y + 0.047, a + 0.006))
     elbow = Vector((0.074, -0.04, r_top + 0.015))
     joint = Vector((pivot.x, pivot.y, a + 0.003))
-    tube("arm", [back, joint, elbow, head], 0.0034, p.brass, "VECTOR")
+    tube("arm", [back, joint, elbow, head], 0.0034, p.arm_brass, "VECTOR")
     weight = disc("weight", 0.0165, 0.026, back, p.bronze, 0.003)
     weight.rotation_mode = "QUATERNION"
     weight.rotation_quaternion = (back - joint).normalized().to_track_quat("Z", "Y")
@@ -77,19 +111,18 @@ def deck(p, near=False):
     box("shell", (0.031, 0.0165, 0.0055), head + Vector((-0.008, -0.006, 0)), p.black, 0.0015, (0, 0, yaw))
     box("cartridge", (0.017, 0.0135, 0.0085), head + Vector((-0.01, -0.0075, -0.006)),
         p.cartridge, 0.001, (0, 0, yaw))
-    disc("knob", 0.0125, 0.016, (0.168, -0.118, TOP + 0.003), p.brass, 0.0015)
-    disc("lamp_dot", 0.0035, 0.003, (0.131, -0.128, TOP - 0.004), p.black, 0.0008)
-    if near:
-        side = Vector((math.sin(yaw), -math.cos(yaw), 0))
-        shell = head + Vector((-0.008, -0.006, 0.003))
-        along = Vector((math.cos(yaw), math.sin(yaw), 0))
-        tube("lift", [shell - side * 0.007 + along * 0.004, shell - side * 0.017 + along * 0.005 + Vector((0, 0, 0.003))],
-             0.0011, p.alu)
-        for step in (-0.004, 0.004):
-            disc("screw", 0.0016, 0.0012, shell + side * step - along * 0.003, p.alu, 0.0003, sides=32)
-        disc("rest", 0.004, 0.03, (0.118, 0.012, TOP + 0.013), p.black, 0.001)
-        box("rest_cup", (0.014, 0.006, 0.004), (0.118, 0.012, TOP + 0.029), p.black, 0.001, (0, 0, math.radians(-40)))
-        box("knob_mark", (0.0012, 0.009, 0.0006), (0.168, -0.1225, TOP + 0.0112), p.black)
+    knob(p, Vector((0.166, -0.116, 0.076)))
+    disc("lamp_dot", 0.0035, 0.003, (0.118, -0.14, TOP - 0.004), p.black, 0.0008)
+    touch_ring("record", (c.x, c.y, r_top), 0.1505)
+    side = Vector((math.sin(yaw), -math.cos(yaw), 0))
+    shell = head + Vector((-0.008, -0.006, 0.003))
+    along = Vector((math.cos(yaw), math.sin(yaw), 0))
+    tube("lift", [shell - side * 0.007 + along * 0.004, shell - side * 0.017 + along * 0.005 + Vector((0, 0, 0.003))],
+         0.0011, p.arm_alu)
+    for step in (-0.004, 0.004):
+        disc("screw", 0.0016, 0.0012, shell + side * step - along * 0.003, p.alu, 0.0003, sides=32)
+    disc("rest", 0.004, 0.03, (0.118, 0.012, TOP + 0.013), p.black, 0.001)
+    box("rest_cup", (0.014, 0.006, 0.004), (0.118, 0.012, TOP + 0.029), p.black, 0.001, (0, 0, math.radians(-40)))
 
 
 def stand(p, shift=0.0):
@@ -100,7 +133,7 @@ def stand(p, shift=0.0):
     box("stand_lip", (0.37, 0.011, 0.012), (s.x + 0.0035, s.y - 0.031, 0.025), p.stand, 0.002, (0, 0, turn))
     sleeve = box("cover_paper", (0.348, 0.0032, 0.348), (s.x, s.y + 0.0185, 0.192), p.paper, 0.0006, (math.radians(-9), 0, turn))
     art_face("cover", sleeve, [(x * 0.172, -0.0019, z * 0.172) for x, z in ((-1, 1), (1, 1), (1, -1), (-1, -1))],
-             art_paper("cover_art", "mask0", 0, p.texture))
+             art_paper("cover_art", "mask0", 0, True))
 
 
 def stack(p, shift=0.0):
@@ -109,7 +142,7 @@ def stack(p, shift=0.0):
         sleeve = box(f"sleeve{i}", (0.28, 0.28, 0.0036), (0.462 + shift + dx, -0.045 + dy, 0.002 + i * 0.0041), p.paper, 0.0005,
                      (0, 0, math.radians(deg)))
         art_face(f"recent{i}", sleeve, [(x * 0.1385, y * 0.1385, 0.002) for x, y in ((-1, 1), (1, 1), (1, -1), (-1, -1))],
-                 art_paper(f"recent_art{i}", f"mask{1 + i // 3}", i % 3, p.texture))
+                 art_paper(f"recent_art{i}", f"mask{1 + i // 3}", i % 3, True))
 
 
 def picture(p, rail_width=0.02, strip=None):
@@ -123,7 +156,7 @@ def picture(p, rail_width=0.02, strip=None):
     mount = box("mount", (fw - t, 0.004, fh - t), f + Vector((0, 0.004, 0)), p.paper)
     pw, ph = (fw - 0.13) / 2, (fh - 0.13) / 2
     art_face("picture", mount, [(x * pw, -0.0025, z * ph) for x, z in ((-1, 1), (1, 1), (1, -1), (-1, -1))],
-             art_paper("picture_art", "mask0", 2, p.texture))
+             art_paper("picture_art", "mask0", 2, True))
     if strip:
         led = glow("led", (1.0, 0.38, 0.1), 22)
         for size, at in (((fw - 0.05, 0.004, 0.006), (0, 0.022, -fh / 2 + 0.012)),
@@ -151,7 +184,7 @@ def lamp(p, at, group=None):
     lathe("lamp_base", [(0, 0), (0.058, 0), (0.061, 0.005), (0.057, 0.013), (0.036, 0.024), (0.02, 0.042), (0.0145, 0.066),
                         (0.0175, 0.08), (0.028, 0.086), (0.028, 0.091), (0, 0.092)], at, p.bronze)
     disc("lamp_stem", 0.0125, 0.085, at + Vector((0, 0, 0.13)), p.brass, 0.001)
-    glass = material("glass", (1.0, 0.95, 0.86), 0.12, Transmission_Weight=1.0, IOR=1.08)
+    glass = blown_glass("glass", (1.0, 0.95, 0.86))
     outer = [(0.071, 0.09), (0.082, 0.1), (0.086, 0.14), (0.086, 0.2), (0.081, 0.24), (0.068, 0.272), (0.046, 0.294), (0.02, 0.304), (0.001, 0.306)]
     shade = lathe("shade", outer, at, glass, 360, flutes=30, depth=0.035)
     shade.visible_shadow = False
@@ -168,7 +201,9 @@ def lamp(p, at, group=None):
     else:
         lathe("bulb", capsule, at, material("opal", (0.86, 0.83, 0.76), 0.35))
     tube("cord", [at + Vector((0.05, 0.02, 0.004)), at + Vector((0.13, 0.05, 0.003)), at + Vector((0.3, 0.03, 0.003)),
-                  at + Vector((0.6, 0.1, 0.003))], 0.0024, p.black)
+                  at + Vector((0.6, 0.1, 0.003))], 0.0024, p.cord)
+    # The shade as the camera sees it, from the side
+    TOUCH["lamp"] = [at + Vector((x, 0, z)) for x, z in ((-0.1, 0.1), (-0.1, 0.23), (-0.05, 0.325), (0.05, 0.325), (0.1, 0.23), (0.1, 0.1))]
     return shade
 
 
@@ -231,7 +266,7 @@ def turntable(p, plate):
             ob.modifiers.move(ob.modifiers.find(name), 0 if name == "round" else 1)
     for x in (-0.19, 0.19):
         for y in (-0.14, 0.14):
-            disc("foot", 0.026, 0.014, (x, y, 0.007), p.black, 0.002)
+            disc("foot", 0.026, 0.014, (x, y, 0.007), p.rubber, 0.002)
     z = 0.075
     c = Vector((-0.055, 0.0, 0))
     disc("well", 0.1605, 0.001, (c.x, c.y, z + 0.0002), p.black)
@@ -241,11 +276,11 @@ def turntable(p, plate):
         bpy.ops.mesh.primitive_uv_sphere_add(segments=10, ring_count=6, radius=0.0016,
                                              location=(c.x + 0.1545 * math.cos(a), c.y + 0.1545 * math.sin(a), z + 0.0155))
         bpy.context.object.data.materials.append(p.alu)
-    disc("mat", 0.1505, 0.003, (c.x, c.y, z + 0.0175), p.black, 0.001)
+    disc("mat", 0.1505, 0.003, (c.x, c.y, z + 0.0175), p.rubber, 0.001)
     r_top = z + 0.0212
     disc("record", 0.1505, 0.0022, (c.x, c.y, r_top - 0.0011), vinyl(), 0.0006, sides=256)
     label_r = 0.05
-    label = disc("label", label_r, 0.0006, (c.x, c.y, r_top + 0.0002), art_paper("label_art", "mask0", 1), sides=256)
+    label = disc("label", label_r, 0.0006, (c.x, c.y, r_top + 0.0002), art_paper("label_art", "mask0", 1, True), sides=256)
     QUADS["label"] = (label, [(x * label_r, y * label_r, 0.0003) for x, y in ((-1, 1), (1, 1), (1, -1), (-1, -1))])
     disc("spindle", 0.0034, 0.012, (c.x, c.y, r_top + 0.005), p.alu, 0.001)
 
@@ -263,7 +298,7 @@ def turntable(p, plate):
     for sign in (-1, 1):
         box("gimbal", (0.02, 0.0045, 0.02), joint + side * 0.013 * sign, p.alu, 0.0012, (0, 0, yaw))
     box("bearing", (0.016, 0.018, 0.013), joint, p.black, 0.002, (0, 0, yaw))
-    tube("arm", [joint - along * 0.05, head - along * 0.012], 0.0042, p.alu, "VECTOR")
+    tube("arm", [joint - along * 0.05, head - along * 0.012], 0.0042, p.arm_alu, "VECTOR")
     turn = (-along).to_track_quat("Z", "Y")
     for name, radius, length, back, mat in (("weight", 0.0175, 0.026, 0.043, p.alu), ("ring", 0.018, 0.006, 0.0275, p.black),
                                             ("socket", 0.0056, 0.014, -(head - joint).length + 0.018, p.black)):
@@ -271,7 +306,7 @@ def turntable(p, plate):
         ob.rotation_mode, ob.rotation_quaternion = "QUATERNION", turn
     box("shell", (0.034, 0.018, 0.004), head + flat * 0.006, p.black, 0.0014, (0, 0, yaw))
     box("cartridge", (0.02, 0.014, 0.009), head + flat * 0.009 - Vector((0, 0, 0.006)), p.cartridge, 0.001, (0, 0, yaw))
-    tube("lift", [head + side * 0.008 + flat * 0.012 + Vector((0, 0, 0.001)), head + side * 0.02 + flat * 0.014 + Vector((0, 0, 0.004))], 0.0012, p.alu)
+    tube("lift", [head + side * 0.008 + flat * 0.012 + Vector((0, 0, 0.001)), head + side * 0.02 + flat * 0.014 + Vector((0, 0, 0.004))], 0.0012, p.arm_alu)
     for step in (-0.0045, 0.0045):
         disc("screw", 0.0018, 0.001, head + side * step + flat * 0.004 + Vector((0, 0, 0.0024)), p.alu, 0.0003, sides=32)
 
@@ -282,10 +317,13 @@ def turntable(p, plate):
         box("mark", (0.009 if i == 0 else 0.0045, 0.0008, 0.0004), slot + Vector((-0.0125 if i == 0 else -0.0105, i * 0.01, 0.0002)), p.black)
     box("slider", (0.02, 0.012, 0.009), slot + Vector((0, 0.014, 0.005)), p.black, 0.0015)
     box("slider_line", (0.018, 0.0011, 0.0004), slot + Vector((0, 0.014, 0.0097)), p.alu)
+    knob(p, Vector((0.146, -0.128, z)))
+    touch_ring("record", (c.x, c.y, r_top), 0.1505)
     # Start: a round button in a ring, and a small light
     start = Vector((-0.196, -0.143, z))
     disc("start_ring", 0.0155, 0.003, start + Vector((0, 0, 0.0015)), p.alu, 0.0008)
     disc("start", 0.0128, 0.005, start + Vector((0, 0, 0.003)), p.black, 0.001)
+    touch_ring("start", start + Vector((0, 0, 0.005)), 0.0165)
     disc("start_light", 0.003, 0.002, start + Vector((0.026, 0, 0.001)), p.brass, 0.0006, sides=48)
     # A place for the adapter of small records
     disc("adapter", 0.0125, 0.007, (-0.2, 0.147, z + 0.0035), p.alu, 0.0015)

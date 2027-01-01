@@ -2,7 +2,7 @@
 
 blender -b --factory-startup -P pack.py -- RENDER_DIR OUT_DIR PARTS
 
-PARTS is light (room.bin, masks.png, scene.json, tone.bin), cutout (cutout.png) or light,cutout.
+PARTS is light (room.bin, knob.bin, masks.png, scene.json, tone.bin), cutout (cutout.png) or light,cutout.
 """
 import json
 import struct
@@ -92,15 +92,21 @@ def smooth(x):
     return x * x * (3 - 2 * x)
 
 
-def pack_light():
-    layers = [read(f"light_{group}") for group in GROUPS]
+def write_layers(path, layers):
     height, width, _ = layers[0].shape
-    with open(OUT / "room.bin", "wb") as f:
+    with open(path, "wb") as f:
         f.write(b"RNOUT2\0\0" + struct.pack("<3I", width, height, len(layers)))
         for layer in layers:
             # Five plain layers would take 74 MB. As PNG, whose four bytes per pixel are the packed value, about a third
             data = png(rgb9e5(layer).astype("<u4").view(np.uint8).reshape(height, width, 4))
             f.write(struct.pack("<I", len(data)) + data)
+
+
+def pack_light():
+    layers = [read(f"light_{group}") for group in GROUPS]
+    height, width, _ = layers[0].shape
+    write_layers(OUT / "room.bin", layers)
+    write_layers(OUT / "knob.bin", [read(f"knob/light_{group}") for group in GROUPS])
 
     # The two suns are one and the same, so only one of them counts
     shown = [layer for group, layer in zip(GROUPS, layers) if group != "sun_b"]
@@ -121,7 +127,7 @@ def pack_light():
         f.write(b"RTONE1\0\0" + struct.pack("<I2f", LUT_SIZE, LUT_MIN, LUT_MAX))
         f.write(np.hstack([np.rint(table * 255), np.full((len(table), 1), 255)]).astype(np.uint8).tobytes())
 
-    data = {"size": [width, height], "layers": GROUPS, **GEOMETRY}
+    data = {"size": [width, height], "layers": GROUPS, **GEOMETRY, "knob_area": json.loads((RENDER / "knob/area.json").read_text())}
     (OUT / "scene.json").write_text(json.dumps(data, indent=1) + "\n", newline="\n")
 
     print("mask pixels per recent cover:", [int((index == 40 * (i + 1)).sum()) for i in range(5)])
