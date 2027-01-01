@@ -59,7 +59,7 @@ impl Touch {
             bottom,
         } = self.monitor;
         *self.shared.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some(([left, top, right, bottom], map.clone()));
+            Some(([left, top, right, bottom], Arc::new(map.clone())));
     }
 }
 

@@ -2,20 +2,23 @@
 
 use runout_scene::{Framing, Ink, SceneKind};
 
-use crate::settings::Player;
+use crate::settings::{Player, Scene};
 
 pub const WIDTH: f32 = 640.0;
-pub const HEIGHT: f32 = 1052.0;
+pub const HEIGHT: f32 = 1136.0;
 const EDGE: f32 = 24.0;
 const INNER: f32 = WIDTH - 2.0 * EDGE;
 
 const ROWS_TOP: f32 = 320.0;
 const ROW: f32 = 40.0;
-const LYRICS_TOP: f32 = ROWS_TOP + 6.0 * ROW + 16.0;
+/// For the explanation under the row that it belongs to.
+const HINT: f32 = 44.0;
+const LYRICS_TOP: f32 = ROWS_TOP + 7.0 * ROW + HINT + 16.0;
 const LAST_TOP: f32 = LYRICS_TOP + 9.0 * ROW + 16.0;
 /// Buttons are a little lower than their row, so that they do not touch.
 const BUTTON: f32 = 32.0;
 const GAP: f32 = 8.0;
+const CARD_GAP: f32 = 12.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Area {
@@ -58,6 +61,11 @@ pub const SOURCE: Area = Area::new(BESIDE_COVER, 65.0, TITLE.w, 18.0);
 pub const LINES: [f32; 4] = [142.0, 312.0, LYRICS_TOP - 8.0, LAST_TOP - 8.0];
 pub const NETWORK: Area = Area::new(EDGE, LAST_TOP + ROW + 6.0, INNER, 52.0);
 
+pub const CONTROLS_HINT: Area = {
+    let row = Row::Controls.area();
+    Area::new(EDGE, row.y + ROW - 4.0, INNER, HINT)
+};
+
 /// How much of a scene's card is picture; its name is below.
 pub const CARD_PICTURE: f32 = 116.0;
 
@@ -69,6 +77,7 @@ pub enum Row {
     ShowText,
     HideCover,
     Photo,
+    Controls,
     Lyrics,
     LyricsSize,
     LyricsTransparency,
@@ -84,11 +93,11 @@ pub enum Row {
 impl Row {
     pub const fn area(self) -> Area {
         let gaps = match self {
-            Row::Startup => 2,
-            _ if self as u32 >= Row::Lyrics as u32 => 1,
-            _ => 0,
+            Row::Startup => HINT + 2.0 * 16.0,
+            _ if self as u32 >= Row::Lyrics as u32 => HINT + 16.0,
+            _ => 0.0,
         };
-        let top = ROWS_TOP + self as u32 as f32 * ROW + gaps as f32 * 16.0;
+        let top = ROWS_TOP + self as u32 as f32 * ROW + gaps;
         Area::new(EDGE, top, INNER, ROW)
     }
 
@@ -159,7 +168,7 @@ pub const PHOTO_NAME: Area = {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Player(Player),
-    Scene(SceneKind),
+    Scene(Scene),
     Framing(Framing),
     HideBackground,
     Size,
@@ -167,6 +176,7 @@ pub enum Action {
     HideCover,
     ChoosePhoto,
     ClearPhoto,
+    Controls,
     Lyrics,
     LyricsSize,
     LyricsTransparency,
@@ -210,6 +220,7 @@ pub fn controls() -> Vec<Control> {
 
     let players = [
         (Player::Automatic, "Automatic", "Player: automatic"),
+        (Player::Spotify, "Spotify", "Player: Spotify"),
         (Player::Spotifast, "Spotifast", "Player: Spotifast"),
         (
             Player::WindowsMedia,
@@ -217,7 +228,7 @@ pub fn controls() -> Vec<Control> {
             "Player: any app that reports to Windows",
         ),
     ];
-    let player_width = (TITLE.w - 2.0 * GAP) / 3.0;
+    let player_width = (TITLE.w - 3.0 * GAP) / 4.0;
     for (i, (player, label, name)) in players.into_iter().enumerate() {
         controls.push(Control {
             action: Action::Player(player),
@@ -235,11 +246,24 @@ pub fn controls() -> Vec<Control> {
     }
 
     let scenes = [
-        (SceneKind::Day, "Daylight", "Scene: daylight"),
-        (SceneKind::Evening, "Evening", "Scene: evening"),
-        (SceneKind::Turntable, "Turntable", "Scene: turntable"),
+        (
+            Scene::ByTime,
+            "By time of day",
+            "Scene: daylight by day and evening after sunset",
+        ),
+        (Scene::Always(SceneKind::Day), "Daylight", "Scene: daylight"),
+        (
+            Scene::Always(SceneKind::Evening),
+            "Evening",
+            "Scene: evening",
+        ),
+        (
+            Scene::Always(SceneKind::Turntable),
+            "Turntable",
+            "Scene: turntable",
+        ),
     ];
-    let card_width = (INNER - 2.0 * 16.0) / 3.0;
+    let card_width = (INNER - 3.0 * CARD_GAP) / 4.0;
     for (i, (scene, label, name)) in scenes.into_iter().enumerate() {
         controls.push(Control {
             action: Action::Scene(scene),
@@ -247,7 +271,7 @@ pub fn controls() -> Vec<Control> {
             label,
             name,
             area: Area::new(
-                EDGE + i as f32 * (card_width + 16.0),
+                EDGE + i as f32 * (card_width + CARD_GAP),
                 LINES[0] + 12.0,
                 card_width,
                 CARD_PICTURE + 30.0,
@@ -328,6 +352,11 @@ pub fn controls() -> Vec<Control> {
             starts_group: true,
         });
     }
+    controls.push(switch(
+        Action::Controls,
+        Row::Controls,
+        "Click and turn things on the desktop",
+    ));
     controls.push(switch(Action::Lyrics, Row::Lyrics, "Show lyrics"));
     controls.extend([lyrics_size, transparency, across, down, tilt]);
     let inks = [
@@ -395,6 +424,12 @@ mod tests {
         let controls = controls();
         let mut areas: Vec<Area> = controls.iter().map(|control| control.area).collect();
         areas.extend([COVER, TITLE, SOURCE, PHOTO_NAME, NETWORK]);
+        // Its first lines may reach into the free lower edge of the row above.
+        areas.push(Area {
+            y: CONTROLS_HINT.y + 4.0,
+            h: CONTROLS_HINT.h - 4.0,
+            ..CONTROLS_HINT
+        });
         areas.extend(SLIDERS.map(|(row, ..)| row.value()));
         areas.extend(LINES.map(|y| Area::new(EDGE, y, INNER, 1.0)));
         for (i, a) in areas.iter().enumerate() {

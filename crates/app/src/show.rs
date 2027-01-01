@@ -368,6 +368,7 @@ pub fn looks_same(a: &State, b: &State) -> bool {
         && (a.spinning, a.animate, a.drift_light) == (b.spinning, b.animate, b.drift_light)
         && (&a.title, &a.artist) == (&b.title, &b.artist)
         && a.show_text == b.show_text
+        && (a.volume, a.knob_lit, a.lamp_on) == (b.volume, b.knob_lit, b.lamp_on)
         && a.lyrics == b.lyrics
         && a.lyrics_style == b.lyrics_style
         && a.look == b.look

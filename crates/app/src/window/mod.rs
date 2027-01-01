@@ -63,6 +63,7 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::board::{Board, WM_CHANGED, WM_COME_FORWARD};
 use crate::log;
+use crate::settings::Scene;
 use draw::{GROUND, Look, Painter, Shown};
 use layout::{Action, Area, Control, HEIGHT, Kind, WIDTH};
 use readers::Readers;
@@ -562,6 +563,7 @@ impl Window {
             Action::HideCover => {
                 store.change(|settings| settings.hide_cover_while_paused ^= true);
             }
+            Action::Controls => store.change(|settings| settings.controls ^= true),
             Action::Lyrics => store.change(|settings| settings.lyrics.on ^= true),
             Action::LyricsColour(ink) => store.change(|settings| settings.lyrics.ink = ink),
             Action::LyricsNeighbours => {
@@ -718,12 +720,15 @@ impl Window {
         let mut whole = RECT::default();
         // SAFETY: a valid out-parameter. The given area can be a part of the control only.
         let _ = unsafe { GetClientRect(handle, &mut whole) };
-        let card = match control.action {
-            Action::Scene(scene) => Some(self.card(scene)),
-            _ => None,
+        let cards = match control.action {
+            Action::Scene(Scene::ByTime) => {
+                vec![self.card(SceneKind::Day), self.card(SceneKind::Evening)]
+            }
+            Action::Scene(Scene::Always(scene)) => vec![self.card(scene)],
+            _ => Vec::new(),
         };
         self.paint_with(|painter, shown| {
-            painter.control(draw.hdc, &whole, control, look, shown, card.as_deref())
+            painter.control(draw.hdc, &whole, control, look, shown, &cards)
         });
         true
     }

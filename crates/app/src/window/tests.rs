@@ -87,20 +87,24 @@ impl Window {
 
 #[test]
 fn everything_can_be_done_from_the_keyboard() {
-    let board = board(Settings::default());
+    let evening = Scene::Always(SceneKind::Evening);
+    let board = board(Settings {
+        scene: evening,
+        ..Settings::default()
+    });
     let window = open(&board, 96);
     let settings = || board.store.get();
     // SAFETY: our own window.
     unsafe { SetFocus(Some(window.handle.get())) }.expect("the keyboard");
-    assert_eq!(window.focus(), Some(Action::Scene(SceneKind::Evening)));
+    assert_eq!(window.focus(), Some(Action::Scene(evening)));
     assert!(!window.is_enabled(Action::Size) && window.is_enabled(Action::Framing(Framing::Mid)));
 
     window.press(VK_RIGHT);
-    assert_eq!(settings().scene, SceneKind::Turntable);
+    assert_eq!(settings().scene, Scene::Always(SceneKind::Turntable));
     assert!(!window.is_enabled(Action::Framing(Framing::Mid)));
     // Around to the first.
     window.press(VK_DOWN);
-    assert_eq!(settings().scene, SceneKind::Day);
+    assert_eq!(settings().scene, Scene::ByTime);
 
     window.press(VK_TAB);
     assert_eq!(window.focus(), Some(Action::Framing(Framing::Wide)));
@@ -125,6 +129,10 @@ fn everything_can_be_done_from_the_keyboard() {
     window.press(VK_TAB);
     assert_eq!(window.focus(), Some(Action::ChoosePhoto));
     // Removing a photo is not possible here.
+    window.press(VK_TAB);
+    assert_eq!(window.focus(), Some(Action::Controls));
+    window.press(VK_SPACE);
+    assert!(!settings().controls);
     window.press(VK_TAB);
     assert_eq!(window.focus(), Some(Action::Lyrics));
     assert!(!window.is_enabled(Action::LyricsSize));
@@ -151,7 +159,7 @@ fn everything_can_be_done_from_the_keyboard() {
     window.press(VK_TAB);
     assert_eq!(window.focus(), Some(Action::Player(Player::Automatic)));
     window.press(VK_RIGHT);
-    assert_eq!(settings().player, Player::Spotifast);
+    assert_eq!(settings().player, Player::Spotify);
 
     // Changes from elsewhere, such as the menu, arrive as well.
     board

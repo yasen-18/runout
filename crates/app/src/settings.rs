@@ -40,6 +40,7 @@ pub const DELAYS: RangeInclusive<f32> = -3.0..=3.0;
 pub enum Player {
     #[default]
     Automatic,
+    Spotify,
     Spotifast,
     WindowsMedia,
 }
@@ -48,8 +49,28 @@ impl From<Player> for Choice {
     fn from(player: Player) -> Self {
         match player {
             Player::Automatic => Choice::Auto,
+            Player::Spotify => Choice::Spotify,
             Player::Spotifast => Choice::Spotifast,
             Player::WindowsMedia => Choice::MediaSessions,
+        }
+    }
+}
+
+/// What the user wants to see.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scene {
+    /// The same room by day and in the evening, as it is outside.
+    #[default]
+    ByTime,
+    Always(SceneKind),
+}
+
+impl Scene {
+    pub fn now(self, is_day: bool) -> SceneKind {
+        match self {
+            Scene::ByTime if is_day => SceneKind::Day,
+            Scene::ByTime => SceneKind::Evening,
+            Scene::Always(scene) => scene,
         }
     }
 }
@@ -89,7 +110,7 @@ impl Default for Lyrics {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
-    pub scene: SceneKind,
+    pub scene: Scene,
     pub framing: Framing,
     pub background: bool,
     /// Used only without background.
@@ -97,6 +118,10 @@ pub struct Settings {
     pub show_text: bool,
     pub hide_cover_while_paused: bool,
     pub photo: Option<PathBuf>,
+    /// Things on the desktop can be clicked and turned.
+    pub controls: bool,
+    /// Only in the file: the user switches it by clicking on it.
+    pub lamp: bool,
     pub lyrics: Lyrics,
     pub player: Player,
     /// Only in the file: Spotifast is normally found by itself.
@@ -106,13 +131,15 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            scene: SceneKind::default(),
+            scene: Scene::default(),
             framing: Framing::default(),
             background: true,
             size: 1.0,
             show_text: true,
             hide_cover_while_paused: false,
             photo: None,
+            controls: true,
+            lamp: true,
             lyrics: Lyrics::default(),
             player: Player::default(),
             spotifast: None,
@@ -121,18 +148,20 @@ impl Default for Settings {
 }
 
 // The words in the file. They must stay readable by later versions.
-const SCENES: [(&str, SceneKind); 3] = [
-    ("day", SceneKind::Day),
-    ("evening", SceneKind::Evening),
-    ("turntable", SceneKind::Turntable),
+const SCENES: [(&str, Scene); 4] = [
+    ("by-time", Scene::ByTime),
+    ("day", Scene::Always(SceneKind::Day)),
+    ("evening", Scene::Always(SceneKind::Evening)),
+    ("turntable", Scene::Always(SceneKind::Turntable)),
 ];
 const FRAMINGS: [(&str, Framing); 3] = [
     ("wide", Framing::Wide),
     ("mid", Framing::Mid),
     ("close", Framing::Close),
 ];
-const PLAYERS: [(&str, Player); 3] = [
+const PLAYERS: [(&str, Player); 4] = [
     ("automatic", Player::Automatic),
+    ("spotify", Player::Spotify),
     ("spotifast", Player::Spotifast),
     ("windows-media", Player::WindowsMedia),
 ];
@@ -220,6 +249,8 @@ impl Settings {
                 usual.hide_cover_while_paused,
             ),
             photo: fields.path("photo"),
+            controls: truth("controls", usual.controls),
+            lamp: truth("lamp", usual.lamp),
             lyrics: Lyrics {
                 on: truth("lyrics", usual.lyrics.on),
                 size: number("lyrics_size", LYRICS_SIZES, usual.lyrics.size),
@@ -257,6 +288,8 @@ impl Settings {
                 truth(self.hide_cover_while_paused)?,
             ),
             ("photo", path_json(self.photo.as_ref())?),
+            ("controls", truth(self.controls)?),
+            ("lamp", truth(self.lamp)?),
             ("lyrics", truth(lyrics.on)?),
             ("lyrics_size", number(lyrics.size)?),
             ("lyrics_transparency", number(lyrics.transparency)?),
@@ -475,13 +508,15 @@ mod tests {
 
     fn unusual() -> Settings {
         Settings {
-            scene: SceneKind::Turntable,
+            scene: Scene::Always(SceneKind::Turntable),
             framing: Framing::Close,
             background: false,
             size: 0.85,
             show_text: false,
             hide_cover_while_paused: true,
             photo: Some("C:\\Pictures\\Ёлка 1.jpg".into()),
+            controls: false,
+            lamp: false,
             lyrics: Lyrics {
                 on: true,
                 size: 1.35,
@@ -540,7 +575,7 @@ mod tests {
     #[test]
     fn each_bad_value_falls_back_alone() {
         let usual = Settings::default();
-        let cases: [(&str, Copy); 18] = [
+        let cases: [(&str, Copy); 20] = [
             ("scene", |to, from| to.scene = from.scene),
             ("framing", |to, from| to.framing = from.framing),
             ("background", |to, from| to.background = from.background),
@@ -550,6 +585,8 @@ mod tests {
                 to.hide_cover_while_paused = from.hide_cover_while_paused;
             }),
             ("photo", |to, from| to.photo.clone_from(&from.photo)),
+            ("controls", |to, from| to.controls = from.controls),
+            ("lamp", |to, from| to.lamp = from.lamp),
             ("lyrics", |to, from| to.lyrics.on = from.lyrics.on),
             ("lyrics_size", |to, from| {
                 to.lyrics.size = from.lyrics.size;

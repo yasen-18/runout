@@ -10,6 +10,7 @@ pub mod geometry;
 pub mod host;
 pub mod log;
 pub mod metrics;
+pub mod mouse;
 mod order;
 pub mod render;
 mod retry;

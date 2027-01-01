@@ -30,12 +30,12 @@ use windows::core::{Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use super::layout::{
-    ARTIST, Action, Area, CARD_PICTURE, COVER, Control, Kind, LINES, NETWORK, NOTES, PHOTO_NAME,
-    Row, SLIDERS, SOURCE, TITLE, WIDTH,
+    ARTIST, Action, Area, CARD_PICTURE, CONTROLS_HINT, COVER, Control, Kind, LINES, NETWORK, NOTES,
+    PHOTO_NAME, Row, SLIDERS, SOURCE, TITLE, WIDTH,
 };
 use super::sliders::{self, Scale};
 use crate::board::Playing;
-use crate::settings::Settings;
+use crate::settings::{Scene, Settings};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Colour(pub u32);
@@ -57,6 +57,10 @@ pub const NETWORK_TEXT: &str = "Runout goes online to fetch a cover, and only wh
     gives its web address instead of the picture. With lyrics on, it also sends the song's title, \
     artist, album and length to lrclib.net. Nothing about you is collected or sent.";
 
+const CONTROLS_TEXT: &str = "Turn the knob to change the volume, by dragging or with the wheel. \
+    Click the record to play or pause, the cover for the next song, the stack for the one before, \
+    and the lamp for its light.";
+
 /// Everything the window shows.
 #[derive(Clone, PartialEq)]
 pub struct Shown {
@@ -76,6 +80,7 @@ impl Shown {
             Action::HideBackground => !settings.background,
             Action::ShowText => settings.show_text,
             Action::HideCover => settings.hide_cover_while_paused,
+            Action::Controls => settings.controls,
             Action::Lyrics => settings.lyrics.on,
             Action::LyricsColour(ink) => settings.lyrics.ink == ink,
             Action::LyricsNeighbours => settings.lyrics.neighbours,
@@ -94,7 +99,7 @@ impl Shown {
     pub fn is_usable(&self, action: Action) -> bool {
         use runout_scene::SceneKind::Turntable;
         match action {
-            Action::Framing(_) => self.settings.scene != Turntable,
+            Action::Framing(_) => self.settings.scene != Scene::Always(Turntable),
             Action::Size => !self.settings.background,
             Action::ClearPhoto => self.settings.photo.is_some(),
             Action::Startup => self.startup_possible,
@@ -193,7 +198,7 @@ impl Painter {
         self.draw(dc, pixels, origin, |painter| painter.everything(shown))
     }
 
-    /// Draws one control. `card` is the picture file for a scene.
+    /// Draws one control. `cards` are the picture files for a scene, side by side.
     pub fn control(
         &mut self,
         dc: HDC,
@@ -201,16 +206,16 @@ impl Painter {
         control: &Control,
         look: Look,
         shown: &Shown,
-        card: Option<&Path>,
+        cards: &[PathBuf],
     ) -> Result<()> {
-        let card = card.and_then(|file| self.card(file));
+        let cards: Vec<_> = cards.iter().map(|file| self.card(file)).collect();
         let area = control.area;
         self.draw(dc, pixels, (area.x, area.y), |painter| {
             let usable = shown.is_usable(control.action);
             let is_on = shown.is_on(control.action);
             match control.kind {
                 Kind::Radio | Kind::Button => painter.button(control, look, is_on, usable),
-                Kind::Card => painter.scene(control, look, is_on, card.as_ref()),
+                Kind::Card => painter.scene(control, look, is_on, &cards),
                 Kind::Switch => painter.switch(control, look, is_on, usable),
                 Kind::Slider => painter.slider(control, look, &shown.settings, usable),
             }
@@ -294,6 +299,7 @@ impl Painter {
             wraps: true,
             ..SMALL
         };
+        self.text(CONTROLS_TEXT, &CONTROLS_HINT, wrapped, QUIET)?;
         self.text(NETWORK_TEXT, &NETWORK, wrapped, QUIET)
     }
 
@@ -333,16 +339,21 @@ impl Painter {
         control: &Control,
         look: Look,
         is_on: bool,
-        picture: Option<&ID2D1Bitmap>,
+        pictures: &[Option<ID2D1Bitmap>],
     ) -> Result<()> {
         let whole = control.area;
         let area = Area::new(whole.x, whole.y, whole.w, CARD_PICTURE).inset(4.0);
-        match picture {
-            Some(picture) => self.picture(picture, &area, 5.0)?,
-            None => {
-                self.fill(&area, 5.0, RAISED);
-                self.record(&area);
-            }
+        let share = area.w / pictures.len() as f32;
+        for (i, picture) in pictures.iter().enumerate() {
+            let part = Area::new(area.x + i as f32 * share, area.y, share, area.h);
+            self.within(&part, || match picture {
+                Some(picture) => self.picture(picture, &area, 5.0),
+                None => {
+                    self.fill(&area, 5.0, RAISED);
+                    self.record(&area);
+                    Ok(())
+                }
+            })?;
         }
         if is_on {
             self.outline(&area.inset(-1.5), 6.0, 2.5, AMBER);
@@ -359,6 +370,24 @@ impl Painter {
         )?;
         self.focus(&whole, look);
         Ok(())
+    }
+
+    /// Nothing that `paint` draws outside of `area` is seen.
+    fn within(&self, area: &Area, paint: impl FnOnce() -> Result<()>) -> Result<()> {
+        let edges = D2D_RECT_F {
+            left: area.x,
+            top: area.y,
+            right: area.right(),
+            bottom: area.bottom(),
+        };
+        // SAFETY: as in `fill`; every clip is taken back.
+        unsafe {
+            self.target
+                .PushAxisAlignedClip(&edges, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let painted = paint();
+            self.target.PopAxisAlignedClip();
+            painted
+        }
     }
 
     fn switch(&self, control: &Control, look: Look, is_on: bool, usable: bool) -> Result<()> {

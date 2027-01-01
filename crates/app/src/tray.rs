@@ -34,6 +34,7 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::board::{Board, WM_COME_FORWARD};
 use crate::log;
+use crate::settings::Scene;
 use crate::window::{self, Opening};
 
 const WM_ICON: u32 = WM_APP + 1;
@@ -56,10 +57,11 @@ const MENU_OPEN: usize = 1;
 const MENU_SETTINGS: usize = 2;
 const MENU_QUIT: usize = 3;
 const MENU_LYRICS: usize = 4;
-const MENU_SCENES: [(usize, SceneKind, &str); 3] = [
-    (10, SceneKind::Day, "Daylight"),
-    (11, SceneKind::Evening, "Evening"),
-    (12, SceneKind::Turntable, "Turntable"),
+const MENU_SCENES: [(usize, Scene, &str); 4] = [
+    (10, Scene::ByTime, "By time of day"),
+    (11, Scene::Always(SceneKind::Day), "Daylight"),
+    (12, Scene::Always(SceneKind::Evening), "Evening"),
+    (13, Scene::Always(SceneKind::Turntable), "Turntable"),
 ];
 
 pub struct Tray {

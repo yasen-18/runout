@@ -5,9 +5,11 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-# Extra features: RtlGetVersion, memory counters, and PrintWindow (used only on the self-test's own window).
+# Extra features: RtlGetVersion, memory counters, asking Explorer for icons, and PrintWindow (used only on the
+# self-test's own window).
 windows = { workspace = true, features = [
-  "Wdk_System_SystemServices", "Win32_System_ProcessStatus", "Win32_Storage_Xps",
+  "Wdk_System_SystemServices", "Win32_System_ProcessStatus", "Win32_Storage_Xps", "Win32_System_Ole",
+  "Win32_System_Variant",
 ] }
 wgpu.workspace = true
 pollster.workspace = true

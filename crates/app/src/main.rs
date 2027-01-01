@@ -6,7 +6,9 @@ mod art;
 mod ask;
 mod assets;
 mod board;
+mod daylight;
 mod director;
+mod hands;
 mod instance;
 mod log;
 mod lookup;
@@ -18,6 +20,7 @@ mod startup;
 mod stats;
 mod system;
 mod tray;
+mod volume;
 mod web;
 mod window;
 
@@ -30,19 +33,21 @@ use std::time::{Duration, Instant};
 use runout_desktop::render::SurfaceMode;
 use runout_desktop::session::{self, Place, Session};
 use runout_desktop::{Waker, win};
-use runout_scene::{Handle, RoomScene, State};
+use runout_scene::{Handle, RoomScene, Screens, State};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
 
 use board::Board;
-use director::Director;
+use director::{Director, Message};
+use hands::Hands;
 use instance::{Instance, Names, Quit};
 use options::Options;
 use settings::{Settings, Store};
 use startup::Startup;
 use stats::Stats;
 use tray::Tray;
+use volume::Volume;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -172,21 +177,28 @@ fn run(
     let handle = Handle::default();
     // The first picture is already the chosen one.
     handle.set(State {
-        look: director::look_for(&chosen, &assets),
+        look: director::look_for(&chosen, daylight::is_day_now(), &assets),
         show_text: chosen.show_text,
+        lamp_on: chosen.lamp || !chosen.controls,
         ..State::default()
     });
+    let screens = Screens::default();
     let mut mode = mode_for(chosen.background);
     let mut session = if options.no_room {
         None
     } else {
-        Some(start_session(options, mode, &assets, &handle)?)
+        Some(start_session(options, mode, &assets, &handle, &screens)?)
     };
     let waker = session.as_ref().map_or_else(Waker::default, Session::waker);
     let mut animations = system::animations_on();
     let spotifast = options.spotifast.clone().or(chosen.spotifast);
     // Dropped before the session, so that nothing wakes a renderer that is closing.
     let director = Director::start(board.clone(), spotifast, animations, handle.clone(), waker)?;
+    let hands = if options.no_room {
+        None
+    } else {
+        start_hands(&director, screens.clone(), handle.clone())
+    };
     // Without it the desktop still works.
     let tray = Tray::start(&names.tray, board.clone(), instance.stopper()?)
         .inspect_err(|error| log::write(&format!("no icon: {error}")))
@@ -206,6 +218,10 @@ fn run(
         if now != animations {
             animations = now;
             director.set_animations(now);
+        }
+        if let (Some((hands, _)), Some(session)) = (&hands, session) {
+            let is_seen = session.controls().any(|control| !control.is_held());
+            hands.watch(is_seen && board.store.get().controls);
         }
         if let Some(stats) = &mut stats {
             stats.tick(session);
@@ -227,7 +243,7 @@ fn run(
             log::write(&format!("starting over with {mode:?}"));
             // The old windows have to go first.
             drop(session.take());
-            let new = start_session(options, mode, &assets, &handle)?;
+            let new = start_session(options, mode, &assets, &handle, &screens)?;
             director.set_waker(new.waker());
             session = Some(new);
         }
@@ -263,6 +279,7 @@ fn start_session(
     mode: SurfaceMode,
     assets: &Path,
     handle: &Handle,
+    screens: &Screens,
 ) -> Result<Session, Error> {
     let options = session::Options {
         place: Place::Desktop,
@@ -270,11 +287,29 @@ fn start_session(
         pause_when_covered: !options.draw_when_covered,
         log_fps: false,
     };
-    let (assets, handle) = (assets.to_path_buf(), handle.clone());
-    let scenes = move |_, _: &Waker| -> Box<dyn runout_desktop::Scene> {
-        Box::new(RoomScene::new(assets.clone(), handle.clone()))
+    let (assets, handle, screens) = (assets.to_path_buf(), handle.clone(), screens.clone());
+    let scenes = move |monitor, _: &Waker| -> Box<dyn runout_desktop::Scene> {
+        let room = RoomScene::new(assets.clone(), handle.clone());
+        Box::new(room.touchable(&screens, monitor))
     };
     Session::start(options, Arc::new(scenes))
+}
+
+/// The knob and everything that can be clicked. Without them the record still turns.
+fn start_hands(director: &Director, screens: Screens, room: Handle) -> Option<(Hands, Volume)> {
+    let (volumes, deeds) = (director.messages(), director.messages());
+    let start = || -> std::io::Result<_> {
+        let volume = Volume::start(move |volume| {
+            let _ = volumes.send(Message::Volume(volume));
+        })?;
+        let hands = Hands::start(screens, room, volume.turner(), move |deed| {
+            let _ = deeds.send(Message::Deed(deed));
+        })?;
+        Ok((hands, volume))
+    };
+    start()
+        .inspect_err(|error| log::write(&format!("nothing can be clicked: {error}")))
+        .ok()
 }
 
 /// Ending the process removes its windows, so nothing can stay behind on the desktop.

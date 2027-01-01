@@ -67,6 +67,18 @@ impl Map {
         }
     }
 
+    /// A map of these outlines, the nearest first, with the middle of the knob and half its size.
+    pub fn of(things: &[(Thing, Vec<(f64, f64)>)], knob: Option<((f64, f64), (f64, f64))>) -> Self {
+        let outline = |points: &[(f64, f64)]| points.iter().map(|at| DVec2::from(*at)).collect();
+        Self {
+            things: things
+                .iter()
+                .map(|(t, points)| (*t, outline(points)))
+                .collect(),
+            knob: knob.map(|(middle, half)| (middle.into(), half.into())),
+        }
+    }
+
     /// What is at this place while `records` lie in the stack.
     pub fn at(&self, x: f64, y: f64, records: usize) -> Option<Thing> {
         let at = DVec2::new(x, y);
@@ -103,7 +115,7 @@ fn is_inside(at: DVec2, outline: &[DVec2]) -> bool {
     crossings.count() % 2 == 1
 }
 
-pub(crate) type Shown = Mutex<Option<(Place, Map)>>;
+pub(crate) type Shown = Mutex<Option<(Place, Arc<Map>)>>;
 
 /// Left, top, right and bottom of a monitor on the virtual screen.
 type Place = [i32; 4];
@@ -122,7 +134,7 @@ impl Screens {
     }
 
     /// The map of the monitor with this point of the virtual screen, and the point on that map.
-    pub fn find(&self, x: i32, y: i32) -> Option<(Map, (f64, f64))> {
+    pub fn find(&self, x: i32, y: i32) -> Option<(Arc<Map>, (f64, f64))> {
         let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         all.iter().filter_map(Weak::upgrade).find_map(|screen| {
             let shown = screen.lock().unwrap_or_else(PoisonError::into_inner);
@@ -206,7 +218,7 @@ mod tests {
         let screens = Screens::default();
         let own = screens.join();
         assert!(screens.find(-10, 10).is_none());
-        *own.lock().expect("own") = Some(([-100, 0, 0, 50], Map::default()));
+        *own.lock().expect("own") = Some(([-100, 0, 0, 50], Arc::default()));
         assert_eq!(
             screens.find(-10, 10).map(|found| found.1),
             Some((90.0, 10.0))

@@ -68,6 +68,11 @@ impl Control {
         self.update(|state| state.hold = hold);
     }
 
+    /// Whether nothing of the desktop can be seen on this monitor.
+    pub fn is_held(&self) -> bool {
+        self.lock().hold
+    }
+
     /// Draws a frame soon, whatever the scene asked for. Waits for the desktop to be visible.
     pub fn wake(&self) {
         self.update(|state| state.woken = true);

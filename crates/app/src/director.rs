@@ -5,25 +5,30 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use runout_desktop::Waker;
 use runout_players::smtc::{AppFilter, SmtcSource};
 use runout_players::spotifast::SpotifastSource;
 use runout_players::{
-    Art, Choice, Event, PlayerSource, Players, Reading, Snapshot, SourceId, Track,
+    Art, Choice, Command, Event, PlayerSource, Players, Reading, Snapshot, SourceId, Track,
 };
-use runout_scene::{Handle, Look, LyricsStyle, Picture, State};
+use runout_scene::{Handle, Look, LyricsStyle, Picture, State, Thing};
 
 use crate::art::{Failure, Loader};
 use crate::assets;
 use crate::board::{Board, Playing, player_name};
+use crate::daylight;
+use crate::hands::Deed;
 use crate::log;
 use crate::lookup;
 use crate::lyrics::{Follower, Song};
-use crate::settings::Settings;
+use crate::settings::{Scene, Settings};
 use crate::show::{Show, looks_same};
 use crate::system;
+
+/// How often to look whether the day has begun or ended.
+const DAYLIGHT_PAUSE: Duration = Duration::from_secs(60);
 
 pub enum Message {
     Player(Event),
@@ -36,6 +41,10 @@ pub enum Message {
     Waker(Waker),
     Animations(bool),
     EnergySaver(bool),
+    /// Of Windows, from 0 to 1.
+    Volume(f32),
+    /// What the user did on the desktop, except for turning the knob.
+    Deed(Deed),
     Stop,
 }
 
@@ -86,6 +95,11 @@ impl Director {
 
     pub fn set_waker(&self, waker: Waker) {
         let _ = self.messages.send(Message::Waker(waker));
+    }
+
+    /// For what happens elsewhere.
+    pub fn messages(&self) -> mpsc::Sender<Message> {
+        self.messages.clone()
     }
 
     /// False if it ended by itself, which only a panic can cause.
@@ -142,6 +156,11 @@ struct Worker {
     source: Option<SourceId>,
     problem: String,
     energy_saver: bool,
+    volume: f32,
+    knob_lit: bool,
+    is_day: bool,
+    /// When to look again.
+    daylight_due: Instant,
 }
 
 impl Worker {
@@ -169,6 +188,10 @@ impl Worker {
             source: None,
             problem: String::new(),
             energy_saver: false,
+            volume: State::default().volume,
+            knob_lit: false,
+            is_day: daylight::is_day_now(),
+            daylight_due: Instant::now() + DAYLIGHT_PAUSE,
         }
     }
 
@@ -206,7 +229,9 @@ impl Worker {
             });
 
             let next_line = self.lyrics.next_change(self.snapshot(), now);
-            let next = self.show.next_change(now).into_iter().chain(next_line);
+            let daylight = (self.settings.scene == Scene::ByTime).then_some(self.daylight_due);
+            let next = self.show.next_change(now).into_iter();
+            let next = next.chain(next_line).chain(daylight);
             let message = match next.min() {
                 Some(at) => inbox.recv_timeout(at.saturating_duration_since(Instant::now())),
                 None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -216,6 +241,25 @@ impl Worker {
                 Ok(message) => self.take(message),
                 Err(RecvTimeoutError::Timeout) => {}
             }
+            self.follow_daylight();
+        }
+    }
+
+    fn follow_daylight(&mut self) {
+        let now = Instant::now();
+        if self.settings.scene != Scene::ByTime || now < self.daylight_due {
+            return;
+        }
+        self.daylight_due = now + DAYLIGHT_PAUSE;
+        let is_day = daylight::is_day_now();
+        if is_day != self.is_day {
+            self.is_day = is_day;
+            log::write(if is_day {
+                "day begins"
+            } else {
+                "evening begins"
+            });
+            self.choose_look();
         }
     }
 
@@ -235,6 +279,10 @@ impl Worker {
                 ink: lyrics.ink,
                 neighbours: lyrics.neighbours,
             },
+            volume: self.volume,
+            knob_lit: self.knob_lit,
+            // Nobody could switch it on again without controls.
+            lamp_on: self.settings.lamp || !self.settings.controls,
             ..self.show.state(now)
         }
     }
@@ -299,8 +347,36 @@ impl Worker {
                 }
                 self.show.set_energy_saver(on);
             }
+            Message::Volume(volume) => self.volume = volume,
+            Message::Deed(deed) => self.follow(deed),
             Message::Stop => {}
         }
+    }
+
+    fn follow(&mut self, deed: Deed) {
+        let command = match deed {
+            Deed::Light(on) => {
+                self.knob_lit = on;
+                return;
+            }
+            // Goes straight to Windows, which then reports the new volume.
+            Deed::Turn(_) | Deed::Click(Thing::Knob) => return,
+            Deed::Click(Thing::Lamp) => {
+                self.board.store.change(|settings| settings.lamp ^= true);
+                return;
+            }
+            Deed::Click(Thing::Record | Thing::Start) => Command::PlayPause,
+            Deed::Click(Thing::Cover) => Command::Next,
+            Deed::Click(Thing::Sleeve(_)) => Command::Previous,
+        };
+        let player = name(self.source.as_ref());
+        let taken = self.players.command(command);
+        let outcome = if taken {
+            ""
+        } else {
+            ", but there is nothing to tell"
+        };
+        log::write(&format!("click: {command:?} for {player}{outcome}"));
     }
 
     fn read_players(&mut self, now: Instant) {
@@ -332,11 +408,8 @@ impl Worker {
             .set_hide_cover_while_paused(new.hide_cover_while_paused);
         let choices = |s: &Settings| (s.scene, s.framing, s.background, s.size);
         if choices(&new) != choices(&old) {
-            let photo = self.show.look().photo.clone();
-            self.show.set_look(Look {
-                photo,
-                ..look_for(&new, &self.board.assets)
-            });
+            self.is_day = daylight::is_day_now();
+            self.choose_look();
         }
         if new.photo != old.photo {
             self.photo_failed = false;
@@ -346,6 +419,14 @@ impl Worker {
                 None => self.set_photo(None),
             }
         }
+    }
+
+    fn choose_look(&mut self) {
+        let photo = self.show.look().photo.clone();
+        self.show.set_look(Look {
+            photo,
+            ..look_for(&self.settings, self.is_day, &self.board.assets)
+        });
     }
 
     fn load_photo(&mut self, photo: PathBuf) {
@@ -386,9 +467,9 @@ impl Worker {
 }
 
 /// The look the user has chosen, without the photo, which has to be read first.
-pub fn look_for(settings: &Settings, assets: &Path) -> Look {
+pub fn look_for(settings: &Settings, is_day: bool, assets: &Path) -> Look {
     let wanted = Look {
-        scene: settings.scene,
+        scene: settings.scene.now(is_day),
         framing: settings.framing,
         background: settings.background,
         size: settings.size,
@@ -446,21 +527,27 @@ mod tests {
     use runout_scene::{Framing, SceneKind};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Duration;
 
     type Script = Arc<Mutex<Vec<Reading>>>;
+    type Commands = Arc<Mutex<Vec<Command>>>;
 
-    struct Scripted(Script);
+    struct Scripted(Script, Commands);
 
     impl PlayerSource for Scripted {
         fn readings(&self) -> Vec<Reading> {
             self.0.lock().expect("script").clone()
+        }
+
+        fn command(&self, _: &SourceId, command: Command) -> bool {
+            self.1.lock().expect("commands").push(command);
+            true
         }
     }
 
     /// A real worker with real covers, but with a scripted player and a counter for a renderer.
     struct Stage {
         script: Script,
+        commands: Commands,
         room: Handle,
         wakes: Arc<AtomicU32>,
         messages: mpsc::Sender<Message>,
@@ -473,7 +560,8 @@ mod tests {
             let (script, room) = (Script::default(), Handle::default());
             let wakes = Arc::new(AtomicU32::new(0));
             let (messages, inbox) = mpsc::channel();
-            let player = Scripted(script.clone());
+            let commands = Commands::default();
+            let player = Scripted(script.clone(), commands.clone());
             let (sender, handle, counter) = (messages.clone(), room.clone(), wakes.clone());
             let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
             let board = Board::new(
@@ -495,6 +583,7 @@ mod tests {
             });
             Self {
                 script,
+                commands,
                 room,
                 wakes,
                 messages,
@@ -674,6 +763,62 @@ mod tests {
         store.change(|settings| settings.player = Player::WindowsMedia);
         stage.wait_for(|state| state.cover.is_some());
         stage.stop();
+    }
+
+    #[test]
+    fn what_the_user_does_reaches_the_room_and_the_player() {
+        let stage = Stage::new();
+        let send = |message| stage.messages.send(message).expect("sent");
+        send(Message::Volume(0.25));
+        send(Message::Deed(Deed::Light(true)));
+        stage.wait_for(|state| state.volume == 0.25 && state.knob_lit);
+
+        // Without a player there is nobody to tell.
+        let click = |thing| send(Message::Deed(Deed::Click(thing)));
+        click(Thing::Record);
+        stage.say(reading("One", PlayState::Playing, &Art::None));
+        stage.wait_for(|state| state.spinning);
+        for thing in [Thing::Start, Thing::Cover, Thing::Sleeve(3), Thing::Record] {
+            click(thing);
+        }
+        click(Thing::Lamp);
+        stage.wait_for(|state| !state.lamp_on);
+        use Command::{Next, PlayPause, Previous};
+        let told = stage.commands.lock().expect("commands").clone();
+        assert_eq!(told, [PlayPause, Next, Previous, PlayPause]);
+
+        // Nobody is left in the dark.
+        stage
+            .board
+            .store
+            .change(|settings| settings.controls = false);
+        stage.wait_for(|state| state.lamp_on);
+        stage
+            .board
+            .store
+            .change(|settings| settings.controls = true);
+        stage.wait_for(|state| !state.lamp_on);
+        click(Thing::Lamp);
+        stage.wait_for(|state| state.lamp_on);
+        stage.stop();
+    }
+
+    #[test]
+    fn the_scene_follows_the_time_only_if_it_should() {
+        let kind = |scene: Scene, is_day| {
+            let settings = Settings {
+                scene,
+                ..Settings::default()
+            };
+            let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+            look_for(&settings, is_day, &assets).scene
+        };
+        assert_eq!(kind(Scene::ByTime, true), SceneKind::Day);
+        assert_eq!(kind(Scene::ByTime, false), SceneKind::Evening);
+        for is_day in [true, false] {
+            let always = Scene::Always(SceneKind::Turntable);
+            assert_eq!(kind(always, is_day), SceneKind::Turntable);
+        }
     }
 
     #[test]
