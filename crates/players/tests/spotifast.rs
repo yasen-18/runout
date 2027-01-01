@@ -1,7 +1,7 @@
 //! Runs the real reading code against a stand-in for `spotifast.exe`.
 
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::{self, Child};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use runout_players::spotifast::SpotifastSource;
 use runout_players::spotifast::parse::NowPlaying;
 use runout_players::spotifast::run::{RunError, now_playing};
-use runout_players::{Art, Event, PlayState, PlayerSource, Snapshot};
+use runout_players::{Art, Command, Event, PlayState, PlayerSource, Snapshot, SourceId};
 
 const PLENTY: Duration = Duration::from_secs(10);
 
@@ -37,7 +37,7 @@ impl Fake {
     }
 
     fn open_app(&mut self) {
-        let app = Command::new(&self.exe).arg("serve").spawn();
+        let app = process::Command::new(&self.exe).arg("serve").spawn();
         self.app = Some(app.expect("start fake app"));
     }
 
@@ -78,6 +78,40 @@ fn read_with(mode: &str) -> Result<NowPlaying, RunError> {
 fn snapshot_with(mode: &str) -> Snapshot {
     let now_playing = read_with(mode).unwrap_or_else(|error| panic!("{mode}: {error}"));
     now_playing.into_snapshot(Instant::now())
+}
+
+#[test]
+fn commands_arrive_in_order_and_show_at_once() {
+    let mut fake = Fake::new("commands", "playing");
+    fake.open_app();
+    let (events, _inbox) = mpsc::channel();
+    let source = SpotifastSource::start(Some(fake.exe.clone()), events);
+    // Regular reads are far apart then.
+    source.nudge().set_session_exists(true);
+    let wait_for = |wanted| {
+        let asked = Instant::now();
+        while source.readings().first().map(|r| r.snapshot.state) != Some(wanted) {
+            assert!(asked.elapsed() < PLENTY, "never {wanted:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+        asked.elapsed()
+    };
+    wait_for(PlayState::Playing);
+    let other = SourceId::MediaSession("Other".into());
+    assert!(!source.command(&other, Command::Next));
+    assert!(source.command(&SourceId::Spotifast, Command::PlayPause));
+    let took = wait_for(PlayState::Paused);
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    for command in [Command::Next, Command::Previous, Command::PlayPause] {
+        assert!(source.command(&SourceId::Spotifast, command));
+    }
+    wait_for(PlayState::Playing);
+    let calls = fake.calls();
+    let words = calls.iter().map(|(what, _)| what.as_str());
+    let words: Vec<_> = words
+        .filter(|what| !["start", "end"].contains(what))
+        .collect();
+    assert_eq!(words, ["play-pause", "next", "previous", "play-pause"]);
 }
 
 #[test]

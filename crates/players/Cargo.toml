@@ -12,3 +12,9 @@ windows.workspace = true
 name = "fake-spotifast"
 path = "tests/fake/spotifast.rs"
 test = false
+
+# Stands in for Spotify.exe; never shipped either.
+[[bin]]
+name = "fake-spotify"
+path = "tests/fake/spotify.rs"
+test = false

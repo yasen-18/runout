@@ -113,15 +113,27 @@ impl fmt::Display for RunError {
     }
 }
 
-/// Runs the command once, blocking for at most about `timeout`.
+/// Asks once, blocking for at most about `timeout`.
 pub fn now_playing(
     exe: &Path,
     timeout: Duration,
     stop: &AtomicBool,
 ) -> Result<NowPlaying, RunError> {
+    let output = run(exe, &["now-playing", "--raw"], timeout, stop)?;
+    let text = std::str::from_utf8(&output).map_err(|_| RunError::Unreadable)?;
+    parse::parse(text).map_err(RunError::Parse)
+}
+
+/// Runs the program once with these arguments and returns what it prints.
+pub fn run(
+    exe: &Path,
+    arguments: &[&str],
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<Vec<u8>, RunError> {
     let deadline = Instant::now() + timeout;
     let mut child = Command::new(exe)
-        .args(["now-playing", "--raw"])
+        .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -135,9 +147,7 @@ pub fn now_playing(
         let _ = child.kill();
         let _ = child.wait();
     }
-    let output = result?;
-    let text = std::str::from_utf8(&output).map_err(|_| RunError::Unreadable)?;
-    parse::parse(text).map_err(RunError::Parse)
+    result
 }
 
 fn collect(child: &mut Child, deadline: Instant, stop: &AtomicBool) -> Result<Vec<u8>, RunError> {

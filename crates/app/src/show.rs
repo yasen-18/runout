@@ -334,7 +334,7 @@ fn offer(reading: &Reading, track: &Track, all: &[Reading], sessions_known: bool
     let at_once = match own {
         Art::None => false,
         Art::Web(_) => sessions_known && session.is_none(),
-        Art::LocalFile(_) | Art::Embedded(_) => true,
+        Art::LocalFile(_) | Art::Embedded(_) | Art::Branded(_) => true,
     };
     (own.clone(), at_once)
 }

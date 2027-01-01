@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::source::{Event, PlayerSource, Reading, SourceId};
+use crate::source::{Command, Event, PlayerSource, Reading, SourceId};
 use crate::track::{PlayState, Snapshot};
 use run::RunError;
 
@@ -39,17 +39,22 @@ const MIN_CALL_GAP: Duration = Duration::from_millis(250);
 /// One bad read is a hiccup. After this many in a row the last reading is no longer trusted.
 const FAILURES_BEFORE_CLEARING: u32 = 2;
 
+enum Wake {
+    Read,
+    Do(Command),
+}
+
 /// Passes on what Spotifast's own media session shows. Never blocks; usable from any thread.
 #[derive(Clone)]
 pub struct Nudge {
-    wake: mpsc::Sender<()>,
+    wake: mpsc::Sender<Wake>,
     has_session: Arc<AtomicBool>,
 }
 
 impl Nudge {
     /// Asks for an immediate read.
     pub fn read_now(&self) {
-        let _ = self.wake.send(());
+        let _ = self.wake.send(Wake::Read);
     }
 
     /// While a session exists, `read_now` is expected on every change and regular reads slow down.
@@ -118,6 +123,10 @@ impl PlayerSource for SpotifastSource {
             })
             .collect()
     }
+
+    fn command(&self, player: &SourceId, command: Command) -> bool {
+        *player == SourceId::Spotifast && self.nudge.wake.send(Wake::Do(command)).is_ok()
+    }
 }
 
 impl Drop for SpotifastSource {
@@ -142,9 +151,13 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(mut self, woken: &mpsc::Receiver<()>) {
+    fn run(mut self, woken: &mpsc::Receiver<Wake>) {
         let mut change_announced = false;
+        let mut commands = Vec::new();
         while !self.stop.load(Ordering::Relaxed) {
+            for command in commands.drain(..) {
+                self.pass_on(command);
+            }
             let mut interval = self.read();
             if change_announced {
                 interval = interval.min(interval::AFTER_CHANGE);
@@ -154,15 +167,36 @@ impl Worker {
             match woken.recv_timeout(interval) {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return,
-                Ok(()) => change_announced = true,
+                Ok(Wake::Read) => {}
+                Ok(Wake::Do(command)) => commands.push(command),
             }
+            change_announced = true;
             // Let the rest of a burst arrive, then answer all of it with one read.
-            while !self.stop.load(Ordering::Relaxed) {
+            // A command must not wait for that.
+            while commands.is_empty() && !self.stop.load(Ordering::Relaxed) {
                 let gap = gap_end.saturating_duration_since(Instant::now());
-                if woken.recv_timeout(gap).is_err() {
-                    break;
+                match woken.recv_timeout(gap) {
+                    Ok(Wake::Read) => {}
+                    Ok(Wake::Do(command)) => commands.push(command),
+                    Err(_) => break,
                 }
             }
+        }
+    }
+
+    /// The next read shows what came of it. Spotifast is running, or there would be nothing to click.
+    fn pass_on(&self, command: Command) {
+        let Some(exe) = &self.found_exe else {
+            return;
+        };
+        let word = match command {
+            Command::PlayPause => "play-pause",
+            Command::Next => "next",
+            Command::Previous => "previous",
+        };
+        if let Err(error) = run::run(exe, &[word], CALL_TIMEOUT, &self.stop) {
+            let problem = format!("Spotifast did not take {word}: {error}");
+            let _ = self.events.send(Event::Problem(problem));
         }
     }
 

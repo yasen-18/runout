@@ -74,6 +74,7 @@ fn load(art: &Art, cancelled: &AtomicBool) -> Result<Picture, Failure> {
     match art {
         Art::None => Err(Failure::Permanent("no cover".into())),
         Art::Embedded(file) => decode(file),
+        Art::Branded(file) => decode(file).map(|picture| picture.without_ground()),
         Art::LocalFile(path) => decode(&read(path)?),
         Art::Web(address) => decode(&web::get(address, cancelled)?),
     }

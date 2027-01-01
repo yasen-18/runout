@@ -6,5 +6,5 @@ pub mod spin;
 pub mod spotifast;
 pub mod track;
 
-pub use source::{Choice, Event, PlayerSource, Players, Reading, SourceId, select};
+pub use source::{Choice, Command, Event, PlayerSource, Players, Reading, SourceId, select};
 pub use track::{Art, PlayState, Snapshot, Track};

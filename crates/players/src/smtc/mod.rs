@@ -25,7 +25,7 @@ use windows::core::{Error, Result};
 pub use pure::AppFilter;
 use pure::{RawTimeline, ticks_since_1601};
 
-use crate::source::{Event, PlayerSource, Reading, SourceId};
+use crate::source::{Command, Event, PlayerSource, Reading, SourceId};
 use crate::spotifast::Nudge;
 use crate::track::{Art, PlayState, Snapshot, Track};
 
@@ -38,7 +38,7 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_THUMBNAIL_BYTES: usize = 8 * 1024 * 1024;
 const MIN_THUMBNAIL_READ: usize = 64 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Signal {
     /// Sessions came, went, or changed order.
     Sessions,
@@ -46,6 +46,7 @@ enum Signal {
     Media(u64),
     /// The session with this key has a new state or position.
     Playback(u64),
+    Do(SourceId, Command),
     Stop,
 }
 
@@ -75,6 +76,7 @@ impl Reaction {
                 Signal::Media(key) | Signal::Playback(key) => {
                     reaction.read_spotifast |= spotifast_keys.contains(key);
                 }
+                Signal::Do(..) => {}
             }
         }
         reaction
@@ -110,6 +112,14 @@ impl PlayerSource for SmtcSource {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    fn command(&self, player: &SourceId, command: Command) -> bool {
+        matches!(player, SourceId::MediaSession(_))
+            && self
+                .signals
+                .send(Signal::Do(player.clone(), command))
+                .is_ok()
     }
 }
 
@@ -179,6 +189,11 @@ impl Worker {
             if reaction.stop {
                 return Ok(());
             }
+            for signal in &batch {
+                if let Signal::Do(player, command) = signal {
+                    self.pass_on(&sessions, player, *command);
+                }
+            }
             if reaction.reopen {
                 sessions = self.open_sessions(&manager, &sessions)?;
                 self.tell_spotifast(&sessions);
@@ -245,6 +260,27 @@ impl Worker {
         Ok(sessions)
     }
 
+    /// The player announces what came of it like any other change.
+    fn pass_on(&self, sessions: &[Watched], player: &SourceId, command: Command) {
+        let Some(watched) = sessions.iter().find(|session| session.source == *player) else {
+            return;
+        };
+        let session = &watched.handlers.session;
+        let request = match command {
+            Command::PlayPause => session.TryTogglePlayPauseAsync(),
+            Command::Next => session.TrySkipNextAsync(),
+            Command::Previous => session.TrySkipPreviousAsync(),
+        };
+        match request.and_then(|request| wait(|done| request.when(done))) {
+            Ok(true) => {}
+            Ok(false) => {
+                let problem = format!("the player did not take {command:?}");
+                let _ = self.events.send(Event::Problem(problem));
+            }
+            Err(error) => self.report(&format!("could not pass on {command:?}"), &error),
+        }
+    }
+
     fn read(&self, session: &mut Watched, media_changed: bool) {
         if let Err(error) = session.read(media_changed) {
             // Usually the session is closing. Showing nothing beats showing something stale.
@@ -304,7 +340,13 @@ impl Watched {
         // Also retried when an earlier attempt failed.
         if media_changed || self.details.is_none() {
             self.details = None;
-            self.details = Some(read_details(session)?);
+            let mut details = read_details(session)?;
+            if self.source.is_spotify()
+                && let Art::Embedded(file) = details.art
+            {
+                details.art = Art::Branded(file);
+            }
+            self.details = Some(details);
         }
         let playback = session.GetPlaybackInfo()?;
         let state = play_state(playback.PlaybackStatus()?, self.last_state);
@@ -544,7 +586,7 @@ impl Drop for SessionHandlers {
 fn poster(signals: &mpsc::Sender<Signal>, signal: Signal) -> impl Fn() + Send + 'static {
     let signals = signals.clone();
     move || {
-        let _ = signals.send(signal);
+        let _ = signals.send(signal.clone());
     }
 }
 
@@ -576,9 +618,12 @@ mod tests {
         const SPOTIFAST: u64 = 4;
         let react = |batch: &[Signal]| Reaction::to(batch, &[SPOTIFAST]);
         for change in [Signal::Playback(SPOTIFAST), Signal::Media(SPOTIFAST)] {
-            let alone = react(&[change]);
+            let alone = react(std::slice::from_ref(&change));
             assert!(alone.read_spotifast && !alone.reopen);
-            for batch in [[change, Signal::Sessions], [Signal::Sessions, change]] {
+            for batch in [
+                [change.clone(), Signal::Sessions],
+                [Signal::Sessions, change],
+            ] {
                 let both = react(&batch);
                 assert!(both.read_spotifast && both.reopen);
             }

@@ -19,12 +19,24 @@ fn main() {
         sleep(Duration::from_secs(20));
         return;
     }
-    if args != ["now-playing", "--raw"] {
-        std::process::exit(64);
-    }
-    log("start");
     let exe = std::env::current_exe().expect("own path");
     let mode = std::fs::read_to_string(exe.with_extension("mode")).unwrap_or_default();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["now-playing", "--raw"] => {}
+        ["play-pause"] => {
+            log("play-pause");
+            let other = if mode == "playing" {
+                "paused"
+            } else {
+                "playing"
+            };
+            std::fs::write(exe.with_extension("mode"), other).expect("write mode");
+            return;
+        }
+        [word @ ("next" | "previous")] => return log(word),
+        _ => std::process::exit(64),
+    }
+    log("start");
     match mode.trim() {
         "playing" => print(&format!("playing{TRACK}{EXTRAS}\n")),
         "paused" => print(&format!("paused{TRACK}{EXTRAS}\n")),

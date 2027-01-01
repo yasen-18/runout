@@ -16,6 +16,16 @@ impl SourceId {
     pub fn is_spotifast_session(&self) -> bool {
         matches!(self, SourceId::MediaSession(app) if app.to_ascii_lowercase().contains("spotifast"))
     }
+
+    /// Spotify's own app, from its website or from the Microsoft Store.
+    pub fn is_spotify(&self) -> bool {
+        let SourceId::MediaSession(app) = self else {
+            return false;
+        };
+        let app = app.to_ascii_lowercase();
+        let program = app.rsplit(['\\', '/']).next().unwrap_or(&app);
+        program == "spotify.exe" || program == "spotify" || app.starts_with("spotifyab.spotify")
+    }
 }
 
 /// The player setting.
@@ -24,10 +34,20 @@ pub enum Choice {
     #[default]
     Auto,
     Spotifast,
+    /// Spotify's own app.
+    Spotify,
     /// Any media session.
     MediaSessions,
     /// One app's media session, by app ID.
     App(String),
+}
+
+/// What a player can be told to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    PlayPause,
+    Next,
+    Previous,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +70,9 @@ pub enum Event {
 pub trait PlayerSource: Send {
     /// The latest readings, most relevant first. Never blocks on the player.
     fn readings(&self) -> Vec<Reading>;
+
+    /// Passes a command on without waiting for the player. False if `player` is not one of its own.
+    fn command(&self, player: &SourceId, command: Command) -> bool;
 }
 
 /// Picks the reading to show: an index into `candidates`, given as (source, state).
@@ -69,6 +92,7 @@ pub fn select(
     let allowed = |id: &SourceId| match choice {
         Choice::Auto => !(has_spotifast && id.is_spotifast_session()),
         Choice::Spotifast => *id == SourceId::Spotifast,
+        Choice::Spotify => id.is_spotify(),
         Choice::MediaSessions => matches!(id, SourceId::MediaSession(_)),
         Choice::App(app) => matches!(id, SourceId::MediaSession(session) if session == app),
     };
@@ -114,6 +138,14 @@ impl Players {
 
     pub fn current(&self) -> Option<&Reading> {
         self.readings.get(self.current?)
+    }
+
+    /// Tells the player that is shown. False if there is none.
+    pub fn command(&self, command: Command) -> bool {
+        self.current().is_some_and(|reading| {
+            let mut sources = self.sources.iter();
+            sources.any(|source| source.command(&reading.source, command))
+        })
     }
 
     /// Every source's latest reading, shown or not.
@@ -267,6 +299,60 @@ mod tests {
         fn readings(&self) -> Vec<Reading> {
             self.0.lock().expect("test lock").clone()
         }
+
+        fn command(&self, player: &SourceId, _: Command) -> bool {
+            self.readings().iter().any(|own| own.source == *player)
+        }
+    }
+
+    #[test]
+    fn spotify_is_told_from_spotifast() {
+        for own in [
+            "Spotify.exe",
+            "Spotify",
+            "C:\\Users\\Someone\\AppData\\Roaming\\Spotify\\Spotify.exe",
+            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+        ] {
+            assert!(app(own).is_spotify(), "{own}");
+            assert!(!app(own).is_spotifast_session(), "{own}");
+        }
+        for other in [
+            "Spotifast.exe",
+            "spotifast",
+            "Music.exe",
+            "NotSpotify.exe",
+            "",
+        ] {
+            assert!(!app(other).is_spotify(), "{other}");
+        }
+        assert!(!SourceId::Spotifast.is_spotify());
+
+        let candidates = [
+            (SourceId::Spotifast, Playing),
+            (app("A"), Playing),
+            (app("Spotify.exe"), Paused),
+        ];
+        let spotify = Some(app("Spotify.exe"));
+        assert_eq!(pick(Choice::Spotify, None, &candidates), spotify);
+        assert_eq!(pick(Choice::Spotify, None, &candidates[..2]), None);
+    }
+
+    #[test]
+    fn commands_go_to_the_player_that_is_shown() {
+        let script = Arc::new(Mutex::new(Vec::new()));
+        let scripted = Scripted(script.clone());
+        let mut players = Players::new(vec![Box::new(scripted)], Choice::Auto);
+        players.refresh();
+        assert!(!players.command(Command::Next));
+        script.lock().expect("test lock").push(Reading {
+            source: app("A"),
+            snapshot: Snapshot {
+                state: Playing,
+                ..Snapshot::stopped(Instant::now())
+            },
+        });
+        players.refresh();
+        assert!(players.command(Command::Next));
     }
 
     #[test]

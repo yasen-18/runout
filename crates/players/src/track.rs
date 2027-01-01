@@ -50,6 +50,8 @@ pub enum Art {
     LocalFile(PathBuf),
     /// An encoded image (PNG, JPEG, ...) supplied by a media session.
     Embedded(Arc<[u8]>),
+    /// The same from Spotify, which puts the cover on a larger ground with its own name below.
+    Branded(Arc<[u8]>),
 }
 
 /// One reading of a player. The position is only true at `read_at`.

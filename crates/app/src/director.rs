@@ -433,7 +433,7 @@ fn origin(art: &Art) -> &'static str {
         Art::None => "from nowhere",
         Art::Web(_) => "from the web",
         Art::LocalFile(_) => "from a file",
-        Art::Embedded(_) => "from the media session",
+        Art::Embedded(_) | Art::Branded(_) => "from the media session",
     }
 }
 

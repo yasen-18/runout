@@ -176,7 +176,7 @@ fn describe(reading: Option<&Reading>) -> String {
         Art::None => "none".to_owned(),
         Art::Web(address) => address.clone(),
         Art::LocalFile(path) => path.display().to_string(),
-        Art::Embedded(image) => format!("{} bytes", image.len()),
+        Art::Embedded(image) | Art::Branded(image) => format!("{} bytes", image.len()),
     };
     format!(
         "[{source}] {:?} {position}/{} s  {:?} by {:?} on {:?}  art: {art}",
