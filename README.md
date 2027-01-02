@@ -6,7 +6,7 @@ A record player for your Windows desktop. Runout replaces your wallpaper with a 
 
 ## Download
 
-**[Download Runout-Setup.exe](https://github.com/yasen-18/runout/releases/latest/download/Runout-Setup.exe)** (about 390 MB, Windows 11, 64-bit)
+**[Download Runout-Setup.exe](https://github.com/yasen-18/runout/releases/latest/download/Runout-Setup.exe)** (about 420 MB, Windows 11, 64-bit)
 
 1. Open the file. The installer is not signed, so Windows may say "Windows protected your PC". Choose **More info**, then **Run anyway**.
 2. Play some music.
@@ -112,7 +112,7 @@ Measured on a Ryzen 5 7535HS with Radeon 660M graphics, at 1920x1200:
 | Paused | 0.01% | 212 MB |
 | Desktop covered | 0.02% | 163 MB |
 
-These are from version 0.3.0, a minute each, while the PC was in use. Version 0.2.2, measured at the same time as 0.3.0, needed as much. Playing also takes about 15% of this small graphics chip. In earlier measurements, lyrics added about 0.2% to the processor, and memory rose to about 570 MB for a moment while switching rooms.
+These are from version 0.3.0, a minute each, while the PC was in use. Version 0.2.2, measured at the same time as 0.3.0, needed as much, and 0.3.1 needs about the same while playing. Playing also takes about 15% of this small graphics chip. In earlier measurements, lyrics added about 0.2% to the processor, and memory rose to about 570 MB for a moment while switching rooms.
 
 ## Build it yourself
 
