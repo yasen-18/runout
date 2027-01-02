@@ -108,11 +108,11 @@ Measured on a Ryzen 5 7535HS with Radeon 660M graphics, at 1920x1200:
 
 | | Processor (all cores = 100%) | Memory |
 |---|---|---|
-| Playing | 0.9% | 278 MB |
+| Playing | 1.5% | 229 MB |
 | Paused | 0.01% | 212 MB |
-| Desktop covered | 0.01% | 132 MB |
+| Desktop covered | 0.02% | 163 MB |
 
-Lyrics bring the processor to 1.1% while playing. The paused and covered numbers are from an earlier build. Memory can rise to about 570 MB for a moment while you switch rooms.
+These are from version 0.3.0, a minute each, while the PC was in use. Version 0.2.2, measured at the same time as 0.3.0, needed as much. Playing also takes about 15% of this small graphics chip. In earlier measurements, lyrics added about 0.2% to the processor, and memory rose to about 570 MB for a moment while switching rooms.
 
 ## Build it yourself
 
