@@ -2,6 +2,8 @@
 import bpy
 from mathutils import Vector
 
+MIRRORS = ("record", "platter", "spindle", "arm", "arm_post", "weight", "lift", "screw", "knob", "knob_cap", "lamp_base", "lamp_stem")
+
 
 def place(name, data, group, at):
     ob = bpy.data.objects.new(name, data)
@@ -22,6 +24,19 @@ def area(name, group, at, target, size, power, color, height=None):
     if height:
         data.shape, data.size_y = "RECTANGLE", height
     return aim(place(name, data, group, at), Vector(target) - Vector(at))
+
+
+def gleam(name, group, at, target, size, power, color, height):
+    """A bright strip that is only ever seen mirrored in the record and in metal: it draws the fans on the one and the line along
+    the other, and lights nothing else."""
+    ob = area(name, group, at, target, size, power, color, height)
+    mirrors = bpy.data.collections.get("mirrors") or bpy.data.collections.new("mirrors")
+    for thing in bpy.data.objects:
+        if thing.name.split(".")[0] in MIRRORS and thing.name not in mirrors.objects:
+            mirrors.objects.link(thing)
+    ob.light_linking.receiver_collection = mirrors
+    ob.visible_camera = ob.visible_diffuse = ob.visible_transmission = False
+    return ob
 
 
 def point(name, group, at, power, color, radius):

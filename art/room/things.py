@@ -23,19 +23,23 @@ class Palette:
     base: bpy.types.Material
     stand: bpy.types.Material
     frame: bpy.types.Material
+    top: bpy.types.Material | None = None  # of the deck; painted metal if left out
+    body: str = "block"  # or slabs, or case: what the deck stands on
     cartridge_color: tuple = (0.42, 0.33, 0.22)
     paper_color: tuple = (0.78, 0.71, 0.6)
 
     def __post_init__(self):
-        self.plate = painted("plate", (0.56, 0.48, 0.4), 0.42)
+        self.plate = self.top or painted("plate", (0.56, 0.48, 0.4), 0.42)
         self.alu = turned("aluminium", (0.78, 0.77, 0.75), 0.24)
         self.brass = turned("brass", (0.72, 0.45, 0.2), 0.26, tarnish=(0.42, 0.34, 0.28), dull=0.8)
-        self.arm_brass = polished("arm_brass", (0.72, 0.45, 0.2), 0.26)
-        self.arm_alu = polished("arm_aluminium", (0.78, 0.77, 0.75), 0.24)
+        self.arm_brass = polished("arm_brass", (0.72, 0.45, 0.2), 0.12)
+        self.arm_alu = polished("arm_aluminium", (0.78, 0.77, 0.75), 0.12)
         self.bronze = bronze("bronze", (0.16, 0.085, 0.04), 0.34)
         self.black = moulded("black", (0.012, 0.012, 0.012), 0.38)
         # Plain, as thin slots and gaps are all edge and corner: wear and dust would cover them
         self.gap = material("gap", (0.007, 0.007, 0.007), 0.5)
+        # Marks are printed pale on wood and black on metal
+        self.print = material("print", (0.72, 0.66, 0.57), 0.5) if self.top else self.black
         self.rubber = rubber("rubber")
         self.cord = braided("cord")
         self.cartridge = moulded("cartridge", self.cartridge_color, 0.4, tuple(min(1, c * 1.6) for c in self.cartridge_color))
@@ -67,7 +71,7 @@ def knob(p, at):
         a = math.radians(-135 + 27 * i)
         long = 0.0042 if i in (0, 5, 10) else 0.0026
         out = Vector((math.sin(a), math.cos(a), 0)) * (radius + 0.0034 + long / 2)
-        box("dial", (0.0009, long, 0.0002), at + out + Vector((0, 0, 0.00005)), p.black, rot=(0, 0, -a))
+        box("dial", (0.0009, long, 0.0002), at + out + Vector((0, 0, 0.00005)), p.print, rot=(0, 0, -a))
     touch_ring("knob", at + Vector((0, 0, height * 0.6)), radius * 1.3)
 
 
@@ -78,10 +82,25 @@ def paint_knob():
     cap.data.materials.append(material("mark", (0.86, 0.82, 0.74), 0.55))
 
 
+def deck_body(p):
+    """From the feet at 8 mm up to the plate's upper side at 76 mm."""
+    if p.body == "slabs":
+        # Three planks with a shadow between them, the uppermost being the plate
+        for name, low, mat in (("base", 0.008, p.base), ("base", 0.0321, p.base), ("plate", 0.0562, p.plate)):
+            box(name, (0.45, 0.35, 0.0198), (0, 0, low + 0.0099), mat, 0.0022)
+        box("core", (0.43, 0.33, 0.06), (0, 0, 0.04), p.gap)
+    elif p.body == "case":
+        # A thick plank that reaches over a narrower case
+        box("base", (0.428, 0.328, 0.042), (0, 0, 0.029), p.base, 0.003)
+        box("plate", (0.45, 0.35, 0.026), (0, 0, 0.063), p.plate, 0.004)
+    else:
+        box("base", (0.45, 0.35, 0.05), (0, 0, 0.033), p.base, 0.004)
+        box("plate", (0.446, 0.346, 0.018), (0, 0, 0.067), p.plate, 0.003)
+
+
 def deck(p):
     """Our own layout, with the arm base on the right and the volume knob in front."""
-    box("base", (0.45, 0.35, 0.05), (0, 0, 0.033), p.base, 0.004)
-    box("plate", (0.446, 0.346, 0.018), (0, 0, 0.067), p.plate, 0.003)
+    deck_body(p)
     for x in (-0.18, 0.18):
         for y in (-0.13, 0.13):
             disc("foot", 0.022, 0.012, (x, y, 0.005), p.rubber, 0.002)
@@ -90,8 +109,8 @@ def deck(p):
         disc("platter", 0.1475 + i * 0.0012, 0.0056, (c.x, c.y, TOP + z), p.alu, 0.0012)
     disc("mat", 0.148, 0.002, (c.x, c.y, TOP + 0.017), p.rubber)
     r_top = TOP + 0.0205
-    disc("record", 0.1505, 0.0022, (c.x, c.y, r_top - 0.0011), vinyl(), 0.0006)
     label_r = 0.0465
+    disc("record", 0.1505, 0.0022, (c.x, c.y, r_top - 0.0011), vinyl(label_r), 0.0006)
     label = disc("label", label_r, 0.0006, (c.x, c.y, r_top + 0.0002), art_paper("label_art", "mask0", 1, True))
     QUADS["label"] = (label, [(x * label_r, y * label_r, 0.0003) for x, y in ((-1, 1), (1, 1), (1, -1), (-1, -1))])
     disc("spindle", 0.0032, 0.014, (c.x, c.y, r_top + 0.006), p.alu, 0.001)
@@ -280,8 +299,8 @@ def turntable(p, plate):
         bpy.context.object.data.materials.append(p.alu)
     disc("mat", 0.1505, 0.003, (c.x, c.y, z + 0.0175), p.rubber, 0.001)
     r_top = z + 0.0212
-    disc("record", 0.1505, 0.0022, (c.x, c.y, r_top - 0.0011), vinyl(), 0.0006, sides=256)
     label_r = 0.05
+    disc("record", 0.1505, 0.0022, (c.x, c.y, r_top - 0.0011), vinyl(label_r), 0.0006, sides=256)
     label = disc("label", label_r, 0.0006, (c.x, c.y, r_top + 0.0002), art_paper("label_art", "mask0", 1, True), sides=256)
     QUADS["label"] = (label, [(x * label_r, y * label_r, 0.0003) for x, y in ((-1, 1), (1, 1), (1, -1), (-1, -1))])
     disc("spindle", 0.0034, 0.012, (c.x, c.y, r_top + 0.005), p.alu, 0.001)
