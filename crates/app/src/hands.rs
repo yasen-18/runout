@@ -378,7 +378,10 @@ fn work(inbox: &mpsc::Receiver<Task>, known: &Known, act: impl Fn(Deed), again: 
                 }
             }
         }
-        if let Some((at, _)) = place.take_if(|(_, when)| *when <= Instant::now()) {
+        if let Some((at, _)) = place.take_if(|(_, when)| *when <= Instant::now())
+            // Other programs are not asked what lies in their windows.
+            && mouse::desktop_at(at.0, at.1) == Some(Ground::WithIcons)
+        {
             let is_icon = mouse::is_icon(at.0, at.1);
             let when = Instant::now();
             known.set(Some(Answer { at, is_icon, when }));

@@ -6,7 +6,7 @@ A record player for your Windows desktop. Runout replaces your wallpaper with a 
 
 ## Download
 
-**[Download Runout-Setup.exe](https://github.com/yasen-18/runout/releases/latest/download/Runout-Setup.exe)** (about 300 MB, Windows 11, 64-bit)
+**[Download Runout-Setup.exe](https://github.com/yasen-18/runout/releases/latest/download/Runout-Setup.exe)** (about 390 MB, Windows 11, 64-bit)
 
 1. Open the file. The installer is not signed, so Windows may say "Windows protected your PC". Choose **More info**, then **Run anyway**.
 2. Play some music.
@@ -20,7 +20,7 @@ It installs for you only and needs no administrator. Remove it like any other ap
 |---|---|
 | ![The same room in daylight, with sun through the blinds](docs/images/day.jpg) | ![A classic silver turntable seen from above](docs/images/turntable.jpg) |
 
-Runout can switch between daylight and evening by itself, when the sun rises and sets where you are. It works that out from your clock, time zone and Windows region, without going online. Choose **By time of day** in the settings. New installations start with it.
+Runout can switch between daylight and evening by itself, about when the sun rises and sets where you are. It works that out from your clock, time zone and Windows region, without going online. Choose **By time of day** in the settings. New installations start with it.
 
 Both rooms come in three views: wide, middle and close.
 
@@ -41,11 +41,11 @@ The things on the desktop work:
 | Do this | And this happens |
 |---|---|
 | Drag the knob on the record player, or turn the mouse wheel over it | The volume of Windows changes. The knob also follows when you change the volume elsewhere. |
-| Hold the record and spin it | You move through the song, forwards or back: one turn is 15 seconds. The time is shown below the title, and the music jumps there when you let go. |
+| Hold the record and spin it | You move through the song, forwards or back: one turn is 15 seconds. The time is shown below the title, unless you have switched the title off, and the music jumps there when you let go. |
 | Click the record, or the start button of the silver turntable | Play or pause |
 | Click the cover on the stand | Next song |
 | Click the stack of covers | Previous song |
-| Click the lamp | Its light goes off or on |
+| Click the lamp in the evening room | Its light goes off or on |
 
 Desktop icons come first: where an icon lies over one of these, you get the icon. You can switch all of this off in the settings, with **Click and turn things on the desktop**.
 
@@ -87,7 +87,7 @@ Runout picks the player by itself, or you can choose one in the settings:
 
 - **Spotify**, its own app for Windows. Spotify in a browser does not show up.
 - **Spotifast**, a desktop music player, read through its `now-playing` command. You don't need it if you use another player.
-- **Windows media**: other apps that tell Windows what they are playing. Web browsers are left out, so that videos don't take over the record. Music played in a browser tab does not show up.
+- **Windows media**: any app that tells Windows what it is playing, Spotify included. Web browsers are left out, so that videos don't take over the record. Music played in a browser tab does not show up.
 
 Runout itself needs no account, login or API key.
 
@@ -98,7 +98,9 @@ No telemetry. Runout goes online for two things only:
 - To fetch a cover, when the player gives a web address instead of the picture.
 - To look up lyrics, if you turn them on. It then sends the song's title, artist, album and length to lrclib.net.
 
-For the controls, Runout watches the mouse while the desktop can be seen. It only looks at whether the pointer is on one of the things in the room. Nothing about it is saved or sent, and it does not watch while windows cover the desktop or while the controls are off.
+For the controls, Runout watches the mouse while the desktop can be seen. It only looks at whether the pointer is on one of the things in the room. Where the pointer goes is not saved, and nothing about it is sent. It does not watch while windows cover the desktop or while the controls are off.
+
+Runout keeps a small log on your PC to help find problems, `%LOCALAPPDATA%\Runout\log.txt`. It also notes when you play, pause, skip or spin with the controls. It is never sent anywhere.
 
 ## Performance
 
@@ -114,7 +116,7 @@ Lyrics bring the processor to 1.1% while playing. The paused and covered numbers
 
 ## Build it yourself
 
-You need Windows 11, an up-to-date [Rust](https://rustup.rs) (1.88 or later, run `rustup update` if unsure) with the Visual Studio C++ build tools, and about 4 GB of free space. The rooms are already rendered and included, so you don't need Blender.
+You need Windows 11, an up-to-date [Rust](https://rustup.rs) (1.90 or later, run `rustup update` if unsure) with the Visual Studio C++ build tools, and about 4 GB of free space. The rooms are already rendered and included, so you don't need Blender.
 
 ```powershell
 cargo run --release -p runout
@@ -158,6 +160,7 @@ cargo test --release
 
 - Choosing which monitors to use. Runout now draws on all of them, but this has only been tested with one.
 - Pausing while the PC is locked or the screen is off
+- Spotify's own app has only been tested with a stand-in. Please [open an issue](https://github.com/yasen-18/runout/issues) if a cover or a control is wrong.
 
 ## Credits
 

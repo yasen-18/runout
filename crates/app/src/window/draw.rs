@@ -59,7 +59,7 @@ pub const NETWORK_TEXT: &str = "Runout goes online to fetch a cover, and only wh
 
 const CONTROLS_TEXT: &str = "Turn the knob to change the volume. Spin the record to move through \
     the song, or click it to play or pause. Click the cover for the next song, the stack for the one \
-    before, and the lamp for its light.";
+    before, and the evening lamp for light.";
 
 /// Everything the window shows.
 #[derive(Clone, PartialEq)]
