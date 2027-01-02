@@ -34,6 +34,8 @@ class Palette:
         self.arm_alu = polished("arm_aluminium", (0.78, 0.77, 0.75), 0.24)
         self.bronze = bronze("bronze", (0.16, 0.085, 0.04), 0.34)
         self.black = moulded("black", (0.012, 0.012, 0.012), 0.38)
+        # Plain, as thin slots and gaps are all edge and corner: wear and dust would cover them
+        self.gap = material("gap", (0.007, 0.007, 0.007), 0.5)
         self.rubber = rubber("rubber")
         self.cord = braided("cord")
         self.cartridge = moulded("cartridge", self.cartridge_color, 0.4, tuple(min(1, c * 1.6) for c in self.cartridge_color))
@@ -269,7 +271,7 @@ def turntable(p, plate):
             disc("foot", 0.026, 0.014, (x, y, 0.007), p.rubber, 0.002)
     z = 0.075
     c = Vector((-0.055, 0.0, 0))
-    disc("well", 0.1605, 0.001, (c.x, c.y, z + 0.0002), p.black)
+    disc("well", 0.1605, 0.001, (c.x, c.y, z + 0.0002), p.gap)
     disc("platter", 0.1565, 0.016, (c.x, c.y, z + 0.008), p.alu, 0.002, sides=256)
     for i in range(120):
         a = math.tau * i / 120
@@ -312,9 +314,9 @@ def turntable(p, plate):
 
     # Pitch: a slot with a slider, fine marks beside it and a longer one in the middle
     slot = Vector((0.199, -0.075, z))
-    box("slot", (0.007, 0.112, 0.0006), slot + Vector((0, 0, 0.0002)), p.black, 0.0002)
+    box("slot", (0.007, 0.112, 0.0006), slot + Vector((0, 0, 0.0002)), p.gap, 0.0002)
     for i in range(-5, 6):
-        box("mark", (0.009 if i == 0 else 0.0045, 0.0008, 0.0004), slot + Vector((-0.0125 if i == 0 else -0.0105, i * 0.01, 0.0002)), p.black)
+        box("mark", (0.009 if i == 0 else 0.0045, 0.0008, 0.0004), slot + Vector((-0.0125 if i == 0 else -0.0105, i * 0.01, 0.0002)), p.gap)
     box("slider", (0.02, 0.012, 0.009), slot + Vector((0, 0.014, 0.005)), p.black, 0.0015)
     box("slider_line", (0.018, 0.0011, 0.0004), slot + Vector((0, 0.014, 0.0097)), p.alu)
     knob(p, Vector((0.146, -0.128, z)))

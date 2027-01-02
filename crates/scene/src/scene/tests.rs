@@ -1390,9 +1390,9 @@ fn the_approved_evening_stays_as_it_is() {
     });
     // Each kind of build gives the same picture every time, but not the same as the other.
     let approved = if cfg!(debug_assertions) {
-        15_670_100_709_561_876_998
+        6_986_024_677_011_118_703
     } else {
-        1_685_863_762_849_275_023
+        17_877_291_411_316_617_231
     };
     assert_eq!(sum, approved);
 }
